@@ -14,6 +14,8 @@
 #   detail   N = 770 shared with a barrier before each exchange: waiting for the slowest task against transfer
 # Lines "SCAN ..." go to the output file; scripts/bench_mpi_table.py turns them into tables and checks the bar
 # (default not slower than single by more than 2 % at any point).
+# Subsets (to continue a scan that ran out of time): MSTAR_SCAN_A, MSTAR_SCAN_N, MSTAR_SCAN_NP (space-separated lists),
+# MSTAR_SCAN_APPEND=1 appends to the output file instead of starting it.
 set -u
 BUILD=$1; OUT=$2; PARTS=${3:-scan,threads,detail}
 [ -n "${MSTAR_SCAN_SETUP:-}" ] && source "$MSTAR_SCAN_SETUP"
@@ -22,11 +24,11 @@ LAUNCH=${MSTAR_SCAN_LAUNCH:-srun --cpu-bind=cores}
 export OMP_PROC_BIND=false
 NT=${SLURM_NTASKS:-112}
 attempts() { awk -v n=$1 'BEGIN{a=int(2000/(3.8e-4*n*n)); if(a<12)a=12; if(a>20000)a=20000; print a}'; }
-: > $OUT
+[ "${MSTAR_SCAN_APPEND:-0}" = 1 ] || : > $OUT
 echo "# $(date) host $(hostname) tasks $NT build $BUILD" >> $OUT
 case ,$PARTS, in *,scan,*)
   export OMP_NUM_THREADS=1
-  for a in 1e-4 0.05; do for n in 8 16 32 64 128 256 512 770 1500; do for np in 1 2 4 8 16 32 64 112; do
+  for a in ${MSTAR_SCAN_A:-1e-4 0.05}; do for n in ${MSTAR_SCAN_N:-8 16 32 64 128 256 512 770 1500}; do for np in ${MSTAR_SCAN_NP:-1 2 4 8 16 32 64 112}; do
     [ $np -le $NT ] || continue
     for mode in single default shared; do
       [ $np = 1 ] && [ $mode != single ] && continue
