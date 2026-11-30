@@ -18,6 +18,9 @@
 
 #include <vector>
 
+// System::set_mpi_fcomm shares device engines as well as host engines
+#define MSTAR_MPI_DEVICE_SHARING 1
+
 namespace mstar {
 
 // PN flags: the values of KETJU's enum ketju_PN_flags
@@ -232,7 +235,8 @@ class System {
     // order, so the result is bitwise that of one task for every task count (same Kokkos threads per task). Smaller
     // systems are integrated by every task on its own without messages. The tasks compare their inputs at entry, the
     // step result after every GBS step and the final state; a difference throws std::runtime_error on every task.
-    // Host memory spaces only (device engines do not share).
+    // Host and device engines alike: a device engine exchanges its force sums through a host copy of the buffer
+    // (any MPI library, no GPU-aware MPI needed); MSTAR_MPI_DEVICE_SHARING tells callers this library does so.
     void set_mpi_fcomm(int fortran_comm);
     void clear_mpi_comm();              // back to the default communicator (none, or MpiSession's)
 

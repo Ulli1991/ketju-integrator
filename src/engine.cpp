@@ -1415,6 +1415,9 @@ struct Engine {
     int mrank = 0, msize = 1;
     bool share = false;
     Kokkos::View<double*, Mem> fbuf;   // 4 doubles per (slot, i): Newtonian acc, u
+    // host copy of fbuf for the messages (the same view when Mem is host memory): device engines exchange through it,
+    // so any MPI library works; 4 (gbs_kmax + 2) N doubles
+    typename Kokkos::View<double*, Mem>::host_mirror_type fbuf_h;
     std::vector<int> fcnt, fdsp;
     static std::uint64_t fnv(std::uint64_t h, const void* q, size_t n) {
         const unsigned char* c = (const unsigned char*)q;
@@ -1447,7 +1450,7 @@ struct Engine {
     void mpi_begin(MPI_Comm c, int min_n, double time_interval) {
         share = false;
         o.perf.mpi_tasks = 1;
-        if (c == MPI_COMM_NULL || !Kokkos::SpaceAccessibility<Kokkos::HostSpace, Mem>::accessible) return;
+        if (c == MPI_COMM_NULL) return;
         int size = 1;
         MPI_Comm_size(c, &size);
         if (size < 2 || o.num_particles < min_n || o.num_particles < 2) return;
@@ -1459,7 +1462,10 @@ struct Engine {
         fcnt.assign(size, 0);
         fdsp.assign(size, 0);
         const size_t need = (size_t)4 * (o.options.gbs_kmax + 2) * o.num_particles;
-        if (fbuf.extent(0) < need) fbuf = Kokkos::View<double*, Mem>("mstar_fbuf", need);
+        if (fbuf.extent(0) < need) {
+            fbuf = Kokkos::View<double*, Mem>("mstar_fbuf", need);
+            fbuf_h = Kokkos::create_mirror_view(fbuf);
+        }
         // same input and same thread count (the force sum is a team reduction: its order follows the team size)
         const Options& q = o.options;
         std::uint64_t h = state_hash();
@@ -1506,29 +1512,7 @@ struct Engine {
         const long L = (long)nslots * N;
         const long L0 = L * mrank / msize, L1 = L * (mrank + 1) / msize;
         const Kokkos::View<double*, Mem> fb = fbuf;
-        if (L1 > L0) {
-            Kokkos::parallel_for("mstar_force_share", Kokkos::TeamPolicy<Exec>((int)(L1 - L0), Kokkos::AUTO),
-                                 KOKKOS_LAMBDA(const Team& t) {
-                const long lr = L0 + t.league_rank();
-                const int s = slot0 + (int)(lr / N), i = (int)(lr % N);
-                Acc4 a;
-                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(t, N), [&](int j, Acc4& sum) {
-                    if (j == i) return;
-                    double dr[3];
-                    const double r2 = dd.separation(s, i, j, dr);
-                    double invr, Ginvr3;
-                    if (!dd.pair_kernel(i, j, r2, invr, Ginvr3)) return;
-                    const double mj = dd.mass(j);
-                    if (j > i) sum.u += mj * invr;
-                    sum.x += mj * (dr[0] * Ginvr3);
-                    sum.y += mj * (dr[1] * Ginvr3);
-                    sum.z += mj * (dr[2] * Ginvr3);
-                }, Kokkos::Sum<Acc4>(a));
-                Kokkos::single(Kokkos::PerTeam(t), [&]() {
-                    fb(4 * lr) = a.x; fb(4 * lr + 1) = a.y; fb(4 * lr + 2) = a.z; fb(4 * lr + 3) = a.u;
-                });
-            });
-        }
+        force_kernel(slot0, L0, L1, true);
         Kokkos::fence();
         for (int q = 0; q < msize; q++) {
             const long a0 = L * q / msize, a1 = L * (q + 1) / msize;
@@ -1540,7 +1524,11 @@ struct Engine {
             MPI_Barrier(comm);
             o.perf.t_wait += wall() - t0;
         }
-        MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL, fb.data(), fcnt.data(), fdsp.data(), MPI_DOUBLE, comm);
+        // through the host copy (no copies when fbuf is host memory): this task's block out, all blocks back in
+        const auto own = std::make_pair((size_t)(4 * L0), (size_t)(4 * L1)), all = std::make_pair((size_t)0, (size_t)(4 * L));
+        Kokkos::deep_copy(Kokkos::subview(fbuf_h, own), Kokkos::subview(fb, own));
+        MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL, fbuf_h.data(), fcnt.data(), fdsp.data(), MPI_DOUBLE, comm);
+        Kokkos::deep_copy(Kokkos::subview(fb, all), Kokkos::subview(fbuf_h, all));
         o.perf.t_comm += wall() - t0;
         Kokkos::parallel_for("mstar_force_fill", Kokkos::RangePolicy<Exec>(0, (int)L), KOKKOS_LAMBDA(int lr) {
             const int s = slot0 + lr / N, i = lr % N;
@@ -1553,23 +1541,23 @@ struct Engine {
     }
 #endif
 
-    // Forces (acc, u) of nslots consecutive slots from slot0: one team per (slot, i)
-    void launch_force(int slot0, int nslots) {
-        const double tf0 = wall();
-#ifdef MSTAR_HAVE_MPI
-        if (share) {
-            launch_force_shared(slot0, nslots);
-            o.perf.t_force += wall() - tf0;
-            return;
-        }
-#endif
+    // Newtonian force sums of the (slot, i) entries lr in [L0, L1), lr = (s - slot0) N + i: one team per entry, the j
+    // loop a team reduction (A100: 3.3 ms per GBS step at N = 1024 against 18.5 ms with one thread per (slot, i) and a
+    // sequential j loop; deterministic for a fixed team size). to_buf: the 4 sums (acc, u) into fbuf at 4 lr (MPI
+    // sharing); else the extra accelerations added and acc, u written. One kernel for both, so that both get the same
+    // team size (Kokkos::AUTO depends on the kernel) and the sums the same order: shared results are bitwise those of
+    // one task on device engines too.
+    void force_kernel(int slot0, long L0, long L1, bool to_buf) {
+        if (L1 <= L0) return;
         const Dev dd = d;
         const int N = d.N;
-        // one team per (slot, i), the j loop a team reduction (A100: 3.3 ms per GBS step at N = 1024 against 18.5 ms
-        // with one thread per (slot, i) and a sequential j loop; deterministic for a fixed team size)
-        Kokkos::parallel_for("mstar_force", Kokkos::TeamPolicy<Exec>(nslots * N, Kokkos::AUTO),
+#ifdef MSTAR_HAVE_MPI
+        const Kokkos::View<double*, Mem> fb = fbuf;
+#endif
+        Kokkos::parallel_for("mstar_force", Kokkos::TeamPolicy<Exec>((int)(L1 - L0), Kokkos::AUTO),
                              KOKKOS_LAMBDA(const Team& t) {
-            const int s = slot0 + t.league_rank() / N, i = t.league_rank() % N;
+            const long lr = L0 + t.league_rank();
+            const int s = slot0 + (int)(lr / N), i = (int)(lr % N);
             Acc4 a;
             Kokkos::parallel_reduce(Kokkos::TeamThreadRange(t, N), [&](int j, Acc4& sum) {
                 if (j == i) return;
@@ -1584,12 +1572,28 @@ struct Engine {
                 sum.z += mj * (dr[2] * Ginvr3);
             }, Kokkos::Sum<Acc4>(a));
             Kokkos::single(Kokkos::PerTeam(t), [&]() {
+#ifdef MSTAR_HAVE_MPI
+                if (to_buf) { fb(4 * lr) = a.x; fb(4 * lr + 1) = a.y; fb(4 * lr + 2) = a.z; fb(4 * lr + 3) = a.u; return; }
+#endif
                 double ai[3] = {a.x, a.y, a.z};
                 dd.extra_vindep(s, i, ai);
                 dd.acc(s, i, 0) = ai[0]; dd.acc(s, i, 1) = ai[1]; dd.acc(s, i, 2) = ai[2];
                 dd.u(s, i) = a.u;
             });
         });
+    }
+
+    // Forces (acc, u) of nslots consecutive slots from slot0: one team per (slot, i)
+    void launch_force(int slot0, int nslots) {
+        const double tf0 = wall();
+#ifdef MSTAR_HAVE_MPI
+        if (share) {
+            launch_force_shared(slot0, nslots);
+            o.perf.t_force += wall() - tf0;
+            return;
+        }
+#endif
+        force_kernel(slot0, 0, (long)nslots * d.N, false);
         o.perf.launches++;
         o.perf.t_force += wall() - tf0;
     }
