@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
     {
         const int nmax = argc > 1 ? std::atoi(argv[1]) : 4096;
         const int steps = argc > 2 ? std::atoi(argv[2]) : 20;
-        const int teamn = argc > 4 ? std::atoi(argv[4]) : 96;
+        const int teamn = argc > 4 ? std::atoi(argv[4]) : 24;
         double lf, rr, la;
         mstar::measure_launch_latency(2000, lf, rr, la);
         std::printf("# exec space %s\n", mstar::execution_space_name());

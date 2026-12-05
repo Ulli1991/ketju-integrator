@@ -102,7 +102,7 @@ template <> struct reduction_identity<mstar::ErrVal2> {
 
 namespace mstar {
 
-enum { S_TIME = 0, S_B = 1, S_T = 2, S_U = 3, S_W = 4, NSCAL = 5 };
+enum { S_TIME = 0, S_B = 1, S_T = 2, S_U = 3, S_W = 4, S_BP = 5, NSCAL = 6 };
 enum { R_POS = 0, R_VEL = 3, R_AUX = 6 };
 
 // All device data of one group. Slots: GBS rows 0..kmax-1, then two state slots (current = "base" = KETJU's state
@@ -140,25 +140,33 @@ struct DevT {
     double soft = 0;                                // star_star_softening
     bool no_ss = false;                             // no_star_star_gravity
     bool ss_mod = false;                            // soft > 0 or no_ss: star-star pairs differ
-    int sd_i = -1, sd_j = -1;                       // nominated binary, valid only when sd_inv < 1
-    double sd_inv = 1;                              // constant 1/kappa during the call
+    int n_sd = 0;                                   // active slowed binaries (0: zero-overhead fast path)
+    V<int*> sd_partner;                             // [N] partner body index (-1 if single)
+    V<double*> sd_inv_p;                            // [N] 1/kappa_b (1.0 if single)
+    V<int*> sd_edge;                                // [N] +(e+1) if ehi(e)==i && elo(e)==j, -(e+1) if swapped, 0 else
+    V<int*> sd_a, sd_b, sd_eb;                      // [max(N/2, 1)] binary endpoints and MST edge index (-1 if non-edge)
+    V<double*> sd_inv_b;                            // [max(N/2, 1)] 1/kappa_b per slowed binary
 
-    // Use the stored relative coordinate when the nominated pair is close in the MST.
-    // Subtracting Cartesian velocities loses small components in a moving binary.
-    KOKKOS_INLINE_FUNCTION double slowdown_relative_velocity(int s, int k) const {
+    // Relative velocity v_i - v_j of slowed binary member i (partner j) in slot s: read directly from MST edge when
+    // connected by a single edge (O(1), no CoM cancellation), else tree proximity path or Cartesian difference.
+    KOKKOS_INLINE_FUNCTION double slowdown_relative_velocity_pair(int s, int i, int j, int ed_code, int k) const {
+        if (ed_code > 0) return evel(s, ed_code - 1, k);
+        if (ed_code < 0) return -evel(s, -ed_code - 1, k);
         int path[MAX_ND], sign[MAX_ND], distance = 0;
-        if (prox(sd_i, sd_j, distance, path, sign)) {
+        if (prox(i, j, distance, path, sign)) {
             double v = 0;
             for (int l = 0; l < distance; ++l) v += sign[l] * evel(s, path[l], k);
             return v;
         }
-        return vel(s, sd_i, k) - vel(s, sd_j, k);
+        return vel(s, i, k) - vel(s, j, k);
     }
     KOKKOS_INLINE_FUNCTION double slowdown_drift_correction(int s, int i, int k) const {
-        if (sd_inv == 1 || (i != sd_i && i != sd_j)) return 0;
-        const double mi = mass(sd_i), mj = mass(sd_j);
-        const double rel = slowdown_relative_velocity(s, k);
-        return (sd_inv - 1) * (i == sd_i ? mj : -mi) / (mi + mj) * rel;
+        if (n_sd == 0) return 0;
+        const int j = sd_partner(i);
+        if (j < 0) return 0;
+        const double mi = mass(i), mj = mass(j);
+        const double rel = slowdown_relative_velocity_pair(s, i, j, sd_edge(i), k);
+        return (sd_inv_p(i) - 1.0) * (mj / (mi + mj)) * rel;
     }
     int cmode = 0;                                  // collisions: 0 off, 1 stop rule, 2 contact merging (in run)
     bool vdep_on = false;                           // the auxiliary-velocity scheme is used (PN pairs or ex.vdep)
@@ -166,9 +174,9 @@ struct DevT {
     V<char*> cbh;                                   // black hole flag per body
     double cc = 0;                                      // c of the collision rule
     bool cmax1 = false;
-    V<double**> data;                               // (kmax + 1, nvars + 2); row kmax: extrapolated result;
-                                                    // column nvars + 1: W, work of the extra velocity-independent forces
-                                                        // column nvars: B (PN work ledger, outside the error control)
+    V<double**> data;                               // (kmax + 1, nvars + 3); row kmax: extrapolated result;
+                                                    // column nvars: B (slowed / LogH work ledger), nvars + 1: W (ext_work),
+                                                    // column nvars + 2: B_phys (physical PN + extra work ledger)
 
     // ---- tree proximity (mst.c: ketju_check_relative_proximity*) ----
     KOKKOS_INLINE_FUNCTION bool prox_nd1(int v1, int v2, int& d, int* path, int* sign) const {
@@ -245,13 +253,17 @@ struct DevT {
             const double r = sqrt(r2);
             invr = softened_inverse_r(r, soft);
             Ginvr3 = G * softened_inverse_r3(r, soft);
+            if (n_sd > 0 && sd_partner(i) == j) {
+                invr *= sd_inv_p(i);
+                Ginvr3 *= sd_inv_p(i);
+            }
             return true;
         }
         invr = 1. / sqrt(r2);
         Ginvr3 = G * invr * invr * invr;
-        if (sd_inv != 1 && ((i == sd_i && j == sd_j) || (i == sd_j && j == sd_i))) {
-            invr *= sd_inv;
-            Ginvr3 *= sd_inv;
+        if (n_sd > 0 && sd_partner(i) == j) {
+            invr *= sd_inv_p(i);
+            Ginvr3 *= sd_inv_p(i);
         }
         return true;
     }
@@ -394,14 +406,19 @@ struct DevT {
             for (int k = 0; k < 3; k++) v2 += vel(s, i, k) * vel(s, i, k);
             sum += 0.5 * mass(i) * v2;
         }, T);
-        if (sd_inv != 1) {
-            double rel2 = 0;
-            for (int k = 0; k < 3; k++) {
-                const double dv = slowdown_relative_velocity(s, k);
-                rel2 += dv * dv;
-            }
-            const double mi = mass(sd_i), mj = mass(sd_j);
-            T += (sd_inv - 1) * 0.5 * mi * mj / (mi + mj) * rel2;
+        if (n_sd > 0) {
+            double dT = 0;
+            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(t, n_sd), [&](int b, double& sum) {
+                const int ia = sd_a(b), ib = sd_b(b), eb = sd_eb(b);
+                double rel2 = 0;
+                for (int k = 0; k < 3; k++) {
+                    const double dv = eb >= 0 ? evel(s, eb, k) : slowdown_relative_velocity_pair(s, ia, ib, 0, k);
+                    rel2 += dv * dv;
+                }
+                const double ma = mass(ia), mb = mass(ib);
+                sum += (sd_inv_b(b) - 1.0) * 0.5 * ma * mb / (ma + mb) * rel2;
+            }, dT);
+            T += dT;
         }
         return T;
     }
@@ -414,19 +431,19 @@ struct DevT {
             scal(s, S_TIME) += dt;
             for (int k = 0; k < 3; k++) {
                 double v = root_s(s, R_VEL + k);
-                if (sd_inv != 1) v += slowdown_drift_correction(s, root, k);
+                if (n_sd > 0) v += slowdown_drift_correction(s, root, k);
                 root_s(s, R_POS + k) += dt * v;
             }
         });
         Kokkos::parallel_for(Kokkos::TeamThreadRange(t, E), [&](int e) {
             for (int k = 0; k < 3; k++) {
                 double v = evel(s, e, k);
-                if (sd_inv != 1) {
+                if (n_sd > 0) {
                     const int hi = ehi(e), lo = elo(e);
                     // For an internal binary edge, compute v/kappa directly. The
                     // subtractive form cancels nearly equal Cartesian quantities.
-                    if ((hi == sd_i && lo == sd_j) || (hi == sd_j && lo == sd_i))
-                        v *= sd_inv;
+                    if (sd_partner(hi) == lo)
+                        v *= sd_inv_p(hi);
                     else
                         v += slowdown_drift_correction(s, hi, k) - slowdown_drift_correction(s, lo, k);
                 }
@@ -575,6 +592,7 @@ struct DevT {
                 for (int i = 0; i < nb; i++)
                     for (int k = 0; k < 3; k++) dB += mass(i) * pnv(s, i, k) * accvd(s, i, k);
                 scal(s, S_B) -= dB * dt;
+                scal(s, S_BP) -= dB * dt;
             });
         }
         Kokkos::parallel_for(Kokkos::TeamThreadRange(t, E), [&](int e) {
@@ -617,25 +635,59 @@ struct DevT {
             t.team_barrier();
         }
         if (track_vi) {
-            // B follows the work of the extra velocity-independent forces, sum m (v_old + v_new) / 2 . a_ext dt
-            // (the exact kinetic-energy change of their kick), so that T + B = U stays consistent (KETJU's branch
-            // leaves B unchanged: the time transformation then drifts from U with the external work)
-            double w = 0;
+            // B follows the change of T_sd under the extra velocity-independent kick, sum m v_drift(v_mid) . a_ext dt,
+            // so T_sd + B = U_sd stays consistent across GBS substeps; S_W tracks the physical work sum m v_mid . a_ext dt.
             if (sweep) {
                 Kokkos::single(Kokkos::PerTeam(t), [&]() { sweep_vel(s, vtmp); });
                 t.team_barrier();
             }
+            if (n_sd == 0) {
+                double w = 0;
+                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(t, N), [&](int v, double& sum) {
+                    double x[3];
+                    if (sweep) { for (int k = 0; k < 3; k++) x[k] = vtmp(s, v, k); }
+                    else vertex_vel(s, v, R_VEL, x);
+                    for (int k = 0; k < 3; k++) {
+                        sum += mass(v) * 0.5 * (vel(s, v, k) + x[k]) * (aext(s, v, k) - am[k]);
+                        vel(s, v, k) = x[k];
+                    }
+                }, w);
+                t.team_barrier();
+                Kokkos::single(Kokkos::PerTeam(t), [&]() { scal(s, S_B) -= w * dt; scal(s, S_BP) -= w * dt; scal(s, S_W) += w * dt; });
+                t.team_barrier();
+                return;
+            }
+            double w_phys = 0, dw_sd = 0;
             Kokkos::parallel_reduce(Kokkos::TeamThreadRange(t, N), [&](int v, double& sum) {
                 double x[3];
                 if (sweep) { for (int k = 0; k < 3; k++) x[k] = vtmp(s, v, k); }
                 else vertex_vel(s, v, R_VEL, x);
                 for (int k = 0; k < 3; k++) {
                     sum += mass(v) * 0.5 * (vel(s, v, k) + x[k]) * (aext(s, v, k) - am[k]);
-                    vel(s, v, k) = x[k];
+                    vtmp(s, v, k) = x[k];
                 }
-            }, w);
+            }, w_phys);
             t.team_barrier();
-            Kokkos::single(Kokkos::PerTeam(t), [&]() { scal(s, S_B) -= w * dt; scal(s, S_W) += w * dt; });
+            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(t, n_sd), [&](int b, double& sum) {
+                const int ia = sd_a(b), ib = sd_b(b);
+                const double mu = mass(ia) * mass(ib) / (mass(ia) + mass(ib));
+                const double fac = sd_inv_b(b) - 1.0;
+                for (int k = 0; k < 3; k++) {
+                    const double dv_old = vel(s, ia, k) - vel(s, ib, k);
+                    const double dv_new = vtmp(s, ia, k) - vtmp(s, ib, k);
+                    const double da_ext = aext(s, ia, k) - aext(s, ib, k);
+                    sum += fac * mu * 0.5 * (dv_old + dv_new) * da_ext;
+                }
+            }, dw_sd);
+            t.team_barrier();
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(t, N), [&](int v) {
+                for (int k = 0; k < 3; k++) vel(s, v, k) = vtmp(s, v, k);
+            });
+            Kokkos::single(Kokkos::PerTeam(t), [&]() {
+                scal(s, S_B) -= (w_phys + dw_sd) * dt;
+                scal(s, S_BP) -= w_phys * dt;
+                scal(s, S_W) += w_phys * dt;
+            });
             t.team_barrier();
             return;
         }
@@ -662,14 +714,19 @@ struct DevT {
         Kokkos::parallel_for(Kokkos::TeamThreadRange(t, Npn), [&](int i) {
             for (int k = 0; k < 3; k++) data(ri, 7 + 6 * E + 3 * i + k) = spin(s, i, k);
         });
-        Kokkos::single(Kokkos::PerTeam(t), [&]() { data(ri, nvars) = scal(s, S_B); data(ri, nvars + 1) = scal(s, S_W); });
+        Kokkos::single(Kokkos::PerTeam(t), [&]() {
+            data(ri, nvars) = scal(s, S_B);
+            data(ri, nvars + 1) = scal(s, S_W);
+            data(ri, nvars + 2) = scal(s, S_BP);
+        });
         t.team_barrier();
     }
     // update_system_from_gbs_result: data row `row` into slot s, then into_Cartesian_from_MST
     KOKKOS_INLINE_FUNCTION void team_unpack(const Team& t, int s, int row) const {
         Kokkos::single(Kokkos::PerTeam(t), [&]() {
             scal(s, S_TIME) = data(row, 0);
-            scal(s, S_W) = 0;   // the work counter restarts at every step
+            scal(s, S_W) = 0;   // the work counters restart at every step
+            scal(s, S_BP) = 0;
             for (int q = 0; q < 6; q++) root_s(s, q) = data(row, 1 + q);
         });
         Kokkos::parallel_for(Kokkos::TeamThreadRange(t, E), [&](int e) {
@@ -1005,7 +1062,7 @@ struct Engine {
     // pair key i N + j (-1: none), 8 r_sep, 9 r_coll, 10 type, 11 extra work, 12 first softening-kernel crossing
     // (fraction of the step, 2: none), 13 first contact crossing (fraction of the step, 2: none), 14 its pair key;
     // from RES_PN the PN positions
-    static constexpr int RES_PN = 15;
+    static constexpr int RES_PN = 16;
     V<double*> res;
     Kokkos::View<long, Mem> ckey;
     Kokkos::View<double, Mem> kink;   // first crossing of a softening-kernel break point in the candidate step
@@ -1018,8 +1075,19 @@ struct Engine {
     V<double*> tmin;                // initial time step reduction
     // host tree
     std::vector<int> h_parent, h_etp, h_level, h_off, h_pe, h_ehi, h_elo;
+    // host SDAR active binary tracking on bslot (unordered pair ia < ib, kappa > 1)
+    struct ActiveBin { int ia, ib; double kappa; };
+    std::vector<ActiveBin> h_sd_active;
+    bool exp_sd_active = false;
+    int exp_sd_i = -1, exp_sd_j = -1;
+    double exp_sd_inv = 1.0;
 
     explicit Engine(System& owner) : o(owner) {}
+    ~Engine() {
+#ifdef MSTAR_HAVE_MPI
+        free_shm_win();
+#endif
+    }
 
     // Experimental entry screen for an isolated binary or a hierarchical triple.
     // Osculating elements describe the entry state and can evolve during a call.
@@ -1082,9 +1150,11 @@ struct Engine {
         d.vi_on = d.ex.vindep || d.tide;
         d.track_vi = (d.ex.vindep && d.ex.track_work) || d.tide;
         d.soft = o.options.star_star_softening;
-        d.sd_inv = 1; d.sd_i = d.sd_j = -1;
+        d.n_sd = 0;
+        exp_sd_active = false; exp_sd_i = exp_sd_j = -1; exp_sd_inv = 1.0;
+        h_sd_active.clear();
         o.perf.applied_slowdown_factor = 1;
-        if (o.options.experimental_slowdown) {
+        if (o.options.experimental_slowdown && !o.options.enable_sdar) {
             const double f = o.options.slowdown_factor;
             if (!std::isfinite(f) || f < 1) throw std::invalid_argument("MSTAR: slowdown_factor must be finite and >= 1");
             const bool supported = Npn == 0 && o.options.star_star_softening == 0 && !o.options.no_star_star_gravity
@@ -1095,8 +1165,9 @@ struct Engine {
                 if (i < 0 || j < 0 || i >= N || j >= N || i == j || !(o.mass[i] > 0) || !(o.mass[j] > 0))
                     throw std::invalid_argument("MSTAR: slowdown needs two distinct positive-mass particles");
                 if (slowdown_clearance(i, j)) {
-                    d.sd_i = i; d.sd_j = j; d.sd_inv = 1 / f;
+                    exp_sd_active = true; exp_sd_i = i; exp_sd_j = j; exp_sd_inv = 1.0 / f;
                     o.perf.applied_slowdown_factor = f;
+                    o.perf.max_slowdown_factor = std::max(o.perf.max_slowdown_factor, f);
                 }
             }
         }
@@ -1109,8 +1180,15 @@ struct Engine {
         if (N == cap_N && Npn == cap_pn && K == cap_k) return;
         cap_N = N; cap_pn = Npn; cap_k = K;
         slots = K + 2;
-        const int E = std::max(N - 1, 1), P = std::max(Npn, 1);
+        const int E = std::max(N - 1, 1), P = std::max(Npn, 1), M = std::max(N / 2, 1);
         d.mass = V<double*>("mstar_mass", N);
+        d.sd_partner = V<int*>("mstar_sdp", N);
+        d.sd_inv_p = V<double*>("mstar_sdip", N);
+        d.sd_edge = V<int*>("mstar_sde", N);
+        d.sd_a = V<int*>("mstar_sda", M);
+        d.sd_b = V<int*>("mstar_sdb", M);
+        d.sd_eb = V<int*>("mstar_sdeb", M);
+        d.sd_inv_b = V<double*>("mstar_sdib", M);
         d.crad = V<double*>("mstar_crad", N);
         d.cbh = V<char*>("mstar_cbh", N);
         d.parent = V<int*>("mstar_parent", N);
@@ -1139,7 +1217,7 @@ struct Engine {
         d.pnv = V<double***>("mstar_pnv", slots, N, 3);
         d.aext = V<double***>("mstar_aext", slots, N, 3);
         d.vtmp = V<double***>("mstar_vtmp", slots, N, 3);
-        d.data = V<double**>("mstar_data", K + 1, d.nvars + 2);
+        d.data = V<double**>("mstar_data", K + 1, d.nvars + 3);
         res = V<double*>("mstar_res", RES_PN + 3 * P);
         h_res = Kokkos::View<double*, Kokkos::HostSpace>("mstar_hres", RES_PN + 3 * P);
         ckey = Kokkos::View<long, Mem>("mstar_ckey");
@@ -1280,6 +1358,7 @@ struct Engine {
         }
         Kokkos::deep_copy(Kokkos::subview(d.scal, s, (int)S_TIME), 0.0);
         Kokkos::deep_copy(Kokkos::subview(d.scal, s, (int)S_W), 0.0);
+        Kokkos::deep_copy(Kokkos::subview(d.scal, s, (int)S_BP), 0.0);
         const bool merge_on = (int)o.collision_radius.size() == N;
         const bool stop_on = (int)o.stop_collisions.radius.size() == N;
         if (merge_on && stop_on) throw std::runtime_error("MSTAR: collision_radius and stop_collisions are exclusive");
@@ -1431,8 +1510,12 @@ struct Engine {
         auto hp = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d.parent);
         auto hl = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d.level);
         auto hh = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d.ehi);
+        h_parent.assign(N, -1); h_level.assign(N, 0);
+        h_ehi.assign(std::max(N - 1, 1), 0); h_elo.assign(std::max(N - 1, 1), 0);
         h_off.assign(N + 1, 0);
         for (int v = 0; v < N; v++) {
+            h_parent[v] = hp(v);
+            h_level[v] = hl(v);
             h_off[v + 1] = h_off[v] + hl(v);
             if (hl(v) == 0) d.root = v;
         }
@@ -1440,6 +1523,7 @@ struct Engine {
         o.perf.mean_tree_depth = (double)h_off[N] / N;
         for (int cnum = 0; cnum < N - 1; cnum++) {
             const int v = hh(cnum), p = hp(v);
+            h_ehi[cnum] = v; h_elo[cnum] = p;
             for (int q = 0; q < hl(p); q++) h_pe[h_off[v] + q] = h_pe[h_off[p] + q];
             h_pe[h_off[v] + hl(p)] = cnum;
         }
@@ -1451,6 +1535,8 @@ struct Engine {
             Kokkos::deep_copy(Kokkos::subview(d.path_edge, std::make_pair((size_t)0, h_pe.size())), hpe);
         }
         auto he = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d.etp);
+        h_etp.assign(N, -1);
+        for (int v = 0; v < N; v++) h_etp[v] = he(v);
         build_prox_table(hp.data(), he.data(), hl.data());
         o.perf.t_mst += wall() - t0;
     }
@@ -1542,6 +1628,385 @@ struct Engine {
             Kokkos::deep_copy(Kokkos::subview(d.prox_len, std::make_pair(0, cnt)), hlen);
             Kokkos::deep_copy(Kokkos::subview(d.prox_ep, std::make_pair(0, cnt), Kokkos::ALL), hep);
         }
+        if (exp_sd_active || d.n_sd > 0) upload_sd_views();
+    }
+
+    // Upload current SDAR binary assignments (either legacy experimental_slowdown or h_sd_active) and refresh MST edge
+    // codes against the current h_ehi / h_elo tree.
+    void upload_sd_views() {
+        const int N = o.num_particles;
+        if (exp_sd_active && !o.options.enable_sdar) {
+            d.n_sd = 1;
+            const int ia = std::min(exp_sd_i, exp_sd_j), ib = std::max(exp_sd_i, exp_sd_j);
+            int eb = -1, c_ia = 0, c_ib = 0;
+            for (int e = 0; e < N - 1; e++) {
+                if (h_ehi[e] == ia && h_elo[e] == ib) { eb = e; c_ia = +(e + 1); c_ib = -(e + 1); break; }
+                if (h_ehi[e] == ib && h_elo[e] == ia) { eb = e; c_ib = +(e + 1); c_ia = -(e + 1); break; }
+            }
+            auto hp = Kokkos::create_mirror_view(d.sd_partner);
+            auto hip = Kokkos::create_mirror_view(d.sd_inv_p);
+            auto he = Kokkos::create_mirror_view(d.sd_edge);
+            for (int i = 0; i < N; i++) { hp(i) = -1; hip(i) = 1.0; he(i) = 0; }
+            hp(ia) = ib; hp(ib) = ia;
+            hip(ia) = exp_sd_inv; hip(ib) = exp_sd_inv;
+            he(ia) = c_ia; he(ib) = c_ib;
+            auto ha = Kokkos::create_mirror_view(d.sd_a);
+            auto hb = Kokkos::create_mirror_view(d.sd_b);
+            auto heb = Kokkos::create_mirror_view(d.sd_eb);
+            auto hib = Kokkos::create_mirror_view(d.sd_inv_b);
+            ha(0) = ia; hb(0) = ib; heb(0) = eb; hib(0) = exp_sd_inv;
+            Kokkos::deep_copy(d.sd_partner, hp);
+            Kokkos::deep_copy(d.sd_inv_p, hip);
+            Kokkos::deep_copy(d.sd_edge, he);
+            Kokkos::deep_copy(d.sd_a, ha);
+            Kokkos::deep_copy(d.sd_b, hb);
+            Kokkos::deep_copy(d.sd_eb, heb);
+            Kokkos::deep_copy(d.sd_inv_b, hib);
+            return;
+        }
+        d.n_sd = (int)h_sd_active.size();
+        if (d.n_sd == 0) return;
+        auto hp = Kokkos::create_mirror_view(d.sd_partner);
+        auto hip = Kokkos::create_mirror_view(d.sd_inv_p);
+        auto he = Kokkos::create_mirror_view(d.sd_edge);
+        for (int i = 0; i < N; i++) { hp(i) = -1; hip(i) = 1.0; he(i) = 0; }
+        auto ha = Kokkos::create_mirror_view(d.sd_a);
+        auto hb = Kokkos::create_mirror_view(d.sd_b);
+        auto heb = Kokkos::create_mirror_view(d.sd_eb);
+        auto hib = Kokkos::create_mirror_view(d.sd_inv_b);
+        for (int q = 0; q < d.n_sd; q++) {
+            const int ia = h_sd_active[q].ia, ib = h_sd_active[q].ib;
+            const double inv_k = 1.0 / h_sd_active[q].kappa;
+            int eb = -1, c_ia = 0, c_ib = 0;
+            for (int e = 0; e < N - 1; e++) {
+                if (h_ehi[e] == ia && h_elo[e] == ib) { eb = e; c_ia = +(e + 1); c_ib = -(e + 1); break; }
+                if (h_ehi[e] == ib && h_elo[e] == ia) { eb = e; c_ib = +(e + 1); c_ia = -(e + 1); break; }
+            }
+            hp(ia) = ib; hp(ib) = ia;
+            hip(ia) = inv_k; hip(ib) = inv_k;
+            he(ia) = c_ia; he(ib) = c_ib;
+            ha(q) = ia; hb(q) = ib; heb(q) = eb; hib(q) = inv_k;
+        }
+        Kokkos::deep_copy(d.sd_partner, hp);
+        Kokkos::deep_copy(d.sd_inv_p, hip);
+        Kokkos::deep_copy(d.sd_edge, he);
+        Kokkos::deep_copy(d.sd_a, ha);
+        Kokkos::deep_copy(d.sd_b, hb);
+        Kokkos::deep_copy(d.sd_eb, heb);
+        Kokkos::deep_copy(d.sd_inv_b, hib);
+    }
+
+    // Wang, Nitadori & Makino (2020) multi-binary adaptive tidal-perturbation SDAR on MST edges of slot s.
+    // Returns true if the active slowed binary set or any kappa_b changed (uploading new sd_* views and booking
+    // delta H_sd into o.sd_dE); min_p_eff_out receives min_b (kappa_b * P_b) whenever a kappa_b decreased.
+    bool update_sdar(int s, bool clear, double& min_p_eff_out) {
+        min_p_eff_out = DBL_MAX;
+        if (!o.options.enable_sdar || o.options.no_star_star_gravity || d.ex.vdep) {
+            if (!h_sd_active.empty()) clear = true;
+            else return false;
+        }
+        const int N = o.num_particles, Npn = o.num_pn_particles;
+        if (N < 2 || (clear && h_sd_active.empty())) return false;
+        const double G = o.constants.G;
+        auto h_ep = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                        Kokkos::subview(d.epos, s, Kokkos::ALL, Kokkos::ALL));
+        auto h_ev = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                        Kokkos::subview(d.evel, s, Kokkos::ALL, Kokkos::ALL));
+        auto pair_energy = [&](int ia, int ib, const auto& hp_opt, const auto& hv_opt, bool have_pv) -> double {
+            double dr[3], dv[3];
+            bool found_edge = false;
+            for (int e = 0; e < N - 1; e++) {
+                if ((h_ehi[e] == ia && h_elo[e] == ib) || (h_ehi[e] == ib && h_elo[e] == ia)) {
+                    const double sg = (h_ehi[e] == ia) ? 1.0 : -1.0;
+                    for (int k = 0; k < 3; k++) { dr[k] = sg * h_ep(e, k); dv[k] = sg * h_ev(e, k); }
+                    found_edge = true;
+                    break;
+                }
+            }
+            if (!found_edge) {
+                int path[MAX_ND], sign[MAX_ND], dist = 0;
+                // root-to-vertex path difference for exact tree relative coords
+                for (int k = 0; k < 3; k++) { dr[k] = 0; dv[k] = 0; }
+                if (!h_off.empty() && !h_pe.empty()) {
+                    for (int p = h_off[ia]; p < h_off[ia + 1]; p++) {
+                        const int e = h_pe[p];
+                        for (int k = 0; k < 3; k++) { dr[k] += h_ep(e, k); dv[k] += h_ev(e, k); }
+                    }
+                    for (int p = h_off[ib]; p < h_off[ib + 1]; p++) {
+                        const int e = h_pe[p];
+                        for (int k = 0; k < 3; k++) { dr[k] -= h_ep(e, k); dv[k] -= h_ev(e, k); }
+                    }
+                    (void)path; (void)sign; (void)dist;
+                } else if (have_pv) {
+                    for (int k = 0; k < 3; k++) { dr[k] = hp_opt(ia, k) - hp_opt(ib, k); dv[k] = hv_opt(ia, k) - hv_opt(ib, k); }
+                }
+            }
+            const double r = std::sqrt(dr[0]*dr[0] + dr[1]*dr[1] + dr[2]*dr[2]);
+            const double v2 = dv[0]*dv[0] + dv[1]*dv[1] + dv[2]*dv[2];
+            const double ma = o.mass[ia], mb = o.mass[ib];
+            const double invr = softened_inverse_r(r, (ia < Npn || ib < Npn) ? 0.0 : d.soft);
+            return 0.5 * (ma * mb / (ma + mb)) * v2 - G * ma * mb * invr;
+        };
+
+        std::vector<ActiveBin> next_active;
+        std::vector<double> next_period;
+        auto h_pos = Kokkos::create_mirror_view(Kokkos::subview(d.pos, s, Kokkos::ALL, Kokkos::ALL));
+        auto h_vel = Kokkos::create_mirror_view(Kokkos::subview(d.vel, s, Kokkos::ALL, Kokkos::ALL));
+        bool have_pv = false;
+        if (!clear) {
+            Kokkos::deep_copy(h_pos, Kokkos::subview(d.pos, s, Kokkos::ALL, Kokkos::ALL));
+            Kokkos::deep_copy(h_vel, Kokkos::subview(d.vel, s, Kokkos::ALL, Kokkos::ALL));
+            have_pv = true;
+            double tt = 0.0;
+            if (d.n_pert > 0) Kokkos::deep_copy(tt, Kokkos::subview(d.scal, s, (int)S_TIME));
+            const bool merge_on = (int)o.collision_radius.size() == N;
+            const bool stop_on = (int)o.stop_collisions.radius.size() == N;
+            double tnorm = 0.0;
+            if (d.tide || d.ex.vindep) {
+                double Ttot[9] = {};
+                if (d.tide) {
+                    Ttot[0] += d.Tt[0]; Ttot[4] += d.Tt[1]; Ttot[8] += d.Tt[2];
+                    Ttot[1] += d.Tt[3]; Ttot[3] += d.Tt[3];
+                    Ttot[5] += d.Tt[4]; Ttot[7] += d.Tt[4];
+                    Ttot[2] += d.Tt[5]; Ttot[6] += d.Tt[5];
+                }
+                if (d.ex.vindep) {
+                    for (int q = 0; q < 9; q++) Ttot[q] += d.ex.A[q];
+                }
+                double s2 = 0.0;
+                for (int q = 0; q < 9; q++) s2 += Ttot[q] * Ttot[q];
+                tnorm = std::sqrt(s2);
+            }
+            struct Cand { double a, e, P; int ia, ib; };
+            std::vector<Cand> cands;
+            cands.reserve(N - 1);
+            for (int e = 0; e < N - 1; e++) {
+                const int u = h_ehi[e], v = h_elo[e];
+                if (u < Npn || v < Npn) continue;
+                const int ia = std::min(u, v), ib = std::max(u, v);
+                const double ma = o.mass[ia], mb = o.mass[ib];
+                if (!(ma > 0.0 && mb > 0.0)) continue;
+                const double mu = G * (ma + mb);
+                double dr[3], dv[3], r2 = 0.0, v2 = 0.0;
+                for (int k = 0; k < 3; k++) {
+                    dr[k] = h_ep(e, k);
+                    dv[k] = h_ev(e, k);
+                    r2 += dr[k] * dr[k];
+                    v2 += dv[k] * dv[k];
+                }
+                if (!(r2 > 0.0)) continue;
+                const double r = std::sqrt(r2);
+                const double eps = 0.5 * v2 - mu / r;
+                if (!(eps < 0.0)) continue;
+                const double a = -mu / (2.0 * eps);
+                double h[3];
+                Dev::cross(dr, dv, h);
+                const double h2 = Dev::dot(h, h);
+                const double e2 = 1.0 + 2.0 * eps * h2 / (mu * mu);
+                if (!(e2 < 1.0)) continue;
+                const double ecc = std::sqrt(std::max(0.0, e2));
+                const double r_peri = h2 / (mu * (1.0 + ecc));
+                if (d.soft > 0.0 && r_peri <= 1.1 * d.soft) continue;
+                double r_coll = 0.0;
+                if (merge_on) {
+                    if (o.collision_radius[ia] > 0.0 && o.collision_radius[ib] > 0.0)
+                        r_coll = o.collision_radius[ia] + o.collision_radius[ib];
+                } else if (stop_on) {
+                    int ctype = 0;
+                    const bool bha = (int)o.stop_collisions.is_bh.size() == N && o.stop_collisions.is_bh[ia] != 0;
+                    const bool bhb = (int)o.stop_collisions.is_bh.size() == N && o.stop_collisions.is_bh[ib] != 0;
+                    r_coll = detail::collision_distance(bha, ma, o.stop_collisions.radius[ia],
+                                                        bhb, mb, o.stop_collisions.radius[ib],
+                                                        G, o.stop_collisions.c, o.stop_collisions.bh_max_single, ctype);
+                }
+                if (r_coll > 0.0 && r_peri <= o.options.sdar_coll_factor * r_coll) continue;
+                const double P = 2.0 * M_PI * std::sqrt(a * a * a / mu);
+                cands.push_back({a, ecc, P, ia, ib});
+            }
+            std::sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) { return x.a < y.a; });
+            std::vector<char> used(N, 0);
+            for (const auto& c : cands) {
+                const int ia = c.ia, ib = c.ib;
+                if (used[ia] || used[ib]) continue;
+                used[ia] = used[ib] = 1;
+                const double ma = o.mass[ia], mb = o.mass[ib], mab = ma + mb;
+                const double r_apo = c.a * (1.0 + c.e);
+                double xcm[3], vcm[3];
+                for (int k = 0; k < 3; k++) {
+                    xcm[k] = (ma * h_pos(ia, k) + mb * h_pos(ib, k)) / mab;
+                    vcm[k] = (ma * h_vel(ia, k) + mb * h_vel(ib, k)) / mab;
+                }
+                bool close_guard = false;
+                double pert_out = 0.0, m_p = 0.0, Rw[3] = {0, 0, 0}, Vw[3] = {0, 0, 0};
+                double min_t_fly = DBL_MAX;
+                const double r_guard2 = 9.0 * r_apo * r_apo;
+                for (int k = 0; k < N; k++) {
+                    if (k == ia || k == ib) continue;
+                    const double mk = o.mass[k];
+                    if (!(mk > 0.0)) continue;
+                    double d0[3], v0[3], d2 = 0.0, v2k = 0.0;
+                    for (int q = 0; q < 3; q++) {
+                        d0[q] = h_pos(k, q) - xcm[q];
+                        v0[q] = h_vel(k, q) - vcm[q];
+                        d2 += d0[q] * d0[q];
+                        v2k += v0[q] * v0[q];
+                    }
+                    if (d2 <= r_guard2) { close_guard = true; break; }
+                    if (v2k > 0.0) min_t_fly = std::min(min_t_fly, std::sqrt(d2 / v2k));
+                    for (int q = 0; q < 3; q++) {
+                        Rw[q] += mk * d0[q];
+                        Vw[q] += mk * v0[q];
+                    }
+                    m_p += mk;
+                    pert_out += mab * mk / (d2 * std::sqrt(d2));
+                }
+                if (close_guard) continue;
+                if (d.ex.vindep) {
+                    for (int q = 0; q < d.ex.n_pm; q++) {
+                        const double mp = d.ex.pm_m[q];
+                        if (!(mp > 0.0)) continue;
+                        double d0[3], d2 = d.ex.pm_eps2, v2k = 0.0;
+                        for (int k = 0; k < 3; k++) {
+                            d0[k] = d.ex.pm_x[q][k] - xcm[k];
+                            d2 += d0[k] * d0[k];
+                            v2k += vcm[k] * vcm[k];
+                        }
+                        if (d2 <= r_guard2) { close_guard = true; break; }
+                        if (v2k > 0.0) min_t_fly = std::min(min_t_fly, std::sqrt(d2 / v2k));
+                        for (int k = 0; k < 3; k++) {
+                            Rw[k] += mp * d0[k];
+                            Vw[k] += mp * (-vcm[k]);
+                        }
+                        m_p += mp;
+                        pert_out += mab * mp / (d2 * std::sqrt(d2));
+                    }
+                }
+                if (close_guard) continue;
+                if (d.n_pert > 0) {
+                    for (int q = 0; q < d.n_pert; q++) {
+                        const double mp = o.perturbers[10 * q];
+                        if (!(mp > 0.0)) continue;
+                        double d0[3], v0[3], d2 = d.ex.pm_eps2, v2k = 0.0;
+                        for (int k = 0; k < 3; k++) {
+                            const double px = o.perturbers[10 * q + 1 + k]
+                                            + tt * (o.perturbers[10 * q + 4 + k] + 0.5 * tt * o.perturbers[10 * q + 7 + k]);
+                            const double pv = o.perturbers[10 * q + 4 + k] + tt * o.perturbers[10 * q + 7 + k];
+                            d0[k] = px - xcm[k];
+                            v0[k] = pv - vcm[k];
+                            d2 += d0[k] * d0[k];
+                            v2k += v0[k] * v0[k];
+                        }
+                        if (d2 <= r_guard2) { close_guard = true; break; }
+                        if (v2k > 0.0) min_t_fly = std::min(min_t_fly, std::sqrt(d2 / v2k));
+                        for (int k = 0; k < 3; k++) {
+                            Rw[k] += mp * d0[k];
+                            Vw[k] += mp * v0[k];
+                        }
+                        m_p += mp;
+                        pert_out += mab * mp / (d2 * std::sqrt(d2));
+                    }
+                }
+                if (close_guard) continue;
+                if (tnorm > 0.0) pert_out += mab * tnorm / G;
+                if (o.options.sdar_ext_tidal > 0.0) pert_out += mab * o.options.sdar_ext_tidal;
+                double kappa = 1.0;
+                if (pert_out <= 0.0) {
+                    // Truly isolated unperturbed 2-body system: slow down up to 1 / sqrt(sdar_kref)
+                    kappa = o.options.sdar_kref > 0.0 ? std::min(1e4, 1.0 / std::sqrt(o.options.sdar_kref)) : 1.0;
+                } else {
+                    const double kappa_org = o.options.sdar_kref * (ma * mb / (r_apo * r_apo * r_apo)) / pert_out;
+                    double kappa_max = kappa_org;
+                    if (m_p > 0.0) {
+                        const double Rn = std::sqrt(Rw[0]*Rw[0] + Rw[1]*Rw[1] + Rw[2]*Rw[2]) / m_p;
+                        const double Vn = std::sqrt(Vw[0]*Vw[0] + Vw[1]*Vw[1] + Vw[2]*Vw[2]) / m_p;
+                        if (Vn > 0.0) kappa_max = std::min(kappa_max, o.options.sdar_c * Rn / (c.P * Vn));
+                    }
+                    if (min_t_fly < DBL_MAX)
+                        kappa_max = std::min(kappa_max, 0.25 * min_t_fly / c.P);
+                    kappa = std::min(kappa_org, kappa_max);
+                }
+                if (o.options.sdar_ext_share > 0.0 && o.options.sdar_ext_tidal > 0.0 && kappa > 1.0) {
+                    const double est = 2.0 * M_PI * (ma * mb / mab) * G * o.options.sdar_ext_tidal * c.a * c.a;
+                    if (est > o.options.sdar_ext_share) kappa = 1.0;
+                }
+                double kappa_old = 1.0;
+                for (const auto& old_b : h_sd_active)
+                    if (old_b.ia == ia && old_b.ib == ib) { kappa_old = old_b.kappa; break; }
+                if (!(kappa > 1.0)) continue;
+                // Hysteresis deadband: avoid micro-jumps when kappa stays within [0.85, 1.25] * kappa_old
+                if (kappa_old > 1.0 && kappa >= 0.85 * kappa_old && kappa <= 1.25 * kappa_old)
+                    kappa = kappa_old;
+                next_active.push_back({ia, ib, kappa});
+                next_period.push_back(c.P);
+                o.perf.max_slowdown_factor = std::max(o.perf.max_slowdown_factor, kappa);
+                o.perf.applied_slowdown_factor = std::max(o.perf.applied_slowdown_factor, kappa);
+            }
+        }
+
+        bool same = (next_active.size() == h_sd_active.size());
+        if (same) {
+            for (size_t q = 0; q < next_active.size(); q++) {
+                if (next_active[q].ia != h_sd_active[q].ia || next_active[q].ib != h_sd_active[q].ib ||
+                    next_active[q].kappa != h_sd_active[q].kappa) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if (same) return false;
+
+        // Compute exact delta H_sd = sum_b (1/kappa_new - 1/kappa_old) E_b using MST edge relative state
+        double dH_sd = 0.0;
+        for (const auto& old_b : h_sd_active) {
+            double k_new = 1.0;
+            for (const auto& nb : next_active)
+                if (nb.ia == old_b.ia && nb.ib == old_b.ib) { k_new = nb.kappa; break; }
+            if (k_new != old_b.kappa) {
+                const double Eb = pair_energy(old_b.ia, old_b.ib, h_pos, h_vel, have_pv);
+                dH_sd += (1.0 / k_new - 1.0 / old_b.kappa) * Eb;
+            }
+        }
+        for (size_t q = 0; q < next_active.size(); q++) {
+            const auto& nb = next_active[q];
+            double k_old = 1.0;
+            for (const auto& old_b : h_sd_active)
+                if (old_b.ia == nb.ia && old_b.ib == nb.ib) { k_old = old_b.kappa; break; }
+            if (k_old == 1.0) {
+                const double Eb = pair_energy(nb.ia, nb.ib, h_pos, h_vel, have_pv);
+                dH_sd += (1.0 / nb.kappa - 1.0) * Eb;
+            }
+            if (nb.kappa < k_old) {
+                min_p_eff_out = std::min(min_p_eff_out, nb.kappa * next_period[q]);
+            }
+        }
+        // Any pair that dropped to kappa = 1: cap physical step by its true orbital period too
+        if (!clear) {
+            for (const auto& old_b : h_sd_active) {
+                bool still = false;
+                for (const auto& nb : next_active)
+                    if (nb.ia == old_b.ia && nb.ib == old_b.ib) { still = true; break; }
+                if (!still) {
+                    const double Eb = pair_energy(old_b.ia, old_b.ib, h_pos, h_vel, have_pv);
+                    if (Eb < 0.0) {
+                        const double ma = o.mass[old_b.ia], mb = o.mass[old_b.ib];
+                        const double mu = G * (ma + mb);
+                        const double a = -G * ma * mb / (2.0 * Eb);
+                        const double P = 2.0 * M_PI * std::sqrt(a * a * a / mu);
+                        min_p_eff_out = std::min(min_p_eff_out, P);
+                    }
+                }
+            }
+        }
+        o.sd_dE += dH_sd;
+        h_sd_active.swap(next_active);
+        upload_sd_views();
+        if (d.n_sd == 0) {
+            // Clear partner array on device just in case, though n_sd == 0 gates all reads
+            auto hp = Kokkos::create_mirror_view(d.sd_partner);
+            for (int i = 0; i < N; i++) hp(i) = -1;
+            Kokkos::deep_copy(d.sd_partner, hp);
+        }
+        return true;
     }
 
 #ifdef MSTAR_HAVE_MPI
@@ -1556,6 +2021,83 @@ struct Engine {
     // so any MPI library works; 4 (gbs_kmax + 2) N doubles
     typename Kokkos::View<double*, Mem>::host_mirror_type fbuf_h;
     std::vector<int> fcnt, fdsp;
+    // MPI-3/MPI-4 intra-node shared-memory window cached across run() calls on the same communicator
+    MPI_Comm win_parent_comm = MPI_COMM_NULL;
+    MPI_Comm shm_comm = MPI_COMM_NULL;
+    MPI_Win shm_win = MPI_WIN_NULL;
+    double* shm_base = nullptr;
+    size_t win_cap = 0;
+    int shm_phase = 0;
+
+    static bool mpi_shm_enabled() {
+        static const bool on = [] {
+            const char* e = std::getenv("MSTAR_MPI_SHM");
+            return !e || std::atoi(e) != 0;
+        }();
+        return on;
+    }
+    void free_shm_win() {
+        int init = 0, fin = 0;
+        if (shm_win != MPI_WIN_NULL || shm_comm != MPI_COMM_NULL) {
+            MPI_Initialized(&init);
+            MPI_Finalized(&fin);
+            if (init && !fin) {
+                if (shm_win != MPI_WIN_NULL) {
+                    MPI_Win_unlock_all(shm_win);
+                    MPI_Win_free(&shm_win);
+                }
+                if (shm_comm != MPI_COMM_NULL) {
+                    MPI_Comm_free(&shm_comm);
+                }
+            }
+        }
+        shm_win = MPI_WIN_NULL;
+        shm_comm = MPI_COMM_NULL;
+        shm_base = nullptr;
+        win_cap = 0;
+        shm_phase = 0;
+        win_parent_comm = MPI_COMM_NULL;
+    }
+    void ensure_shm_win(MPI_Comm c, size_t need) {
+        const size_t dbl_need = 2 * need;
+        if (!mpi_shm_enabled()) {
+            if (shm_win != MPI_WIN_NULL || shm_comm != MPI_COMM_NULL) free_shm_win();
+            return;
+        }
+        if (c == win_parent_comm && dbl_need <= win_cap) return;
+        free_shm_win();
+        win_parent_comm = c;
+        MPI_Comm_split_type(c, MPI_COMM_TYPE_SHARED, mrank, MPI_INFO_NULL, &shm_comm);
+        int shm_size = 1, shm_rank = 0;
+        MPI_Comm_size(shm_comm, &shm_size);
+        MPI_Comm_rank(shm_comm, &shm_rank);
+        if (shm_size == msize) {
+            MPI_Info info = MPI_INFO_NULL;
+            MPI_Info_create(&info);
+            MPI_Info_set(info, "alloc_shared_noncontig", "false");
+#if defined(MPI_VERSION) && MPI_VERSION >= 4
+            MPI_Info_set(info, "mpi_assert_memory_alloc_kinds", "system");
+#endif
+            void* base_ptr = nullptr;
+            const MPI_Aint alloc_bytes = shm_rank == 0 ? (MPI_Aint)(dbl_need * sizeof(double)) : 0;
+            MPI_Win_allocate_shared(alloc_bytes, (int)sizeof(double), info, shm_comm, &base_ptr, &shm_win);
+            MPI_Info_free(&info);
+            if (shm_rank > 0) {
+                MPI_Aint sz0 = 0;
+                int disp0 = 0;
+                MPI_Win_shared_query(shm_win, 0, &sz0, &disp0, &base_ptr);
+            }
+            shm_base = static_cast<double*>(base_ptr);
+            MPI_Win_lock_all(MPI_MODE_NOCHECK, shm_win);
+            win_cap = dbl_need;
+            shm_phase = 0;
+        } else {
+            MPI_Comm_free(&shm_comm);
+            shm_comm = MPI_COMM_NULL;
+            shm_base = nullptr;
+            win_cap = dbl_need;
+        }
+    }
     static std::uint64_t fnv(std::uint64_t h, const void* q, size_t n) {
         const unsigned char* c = (const unsigned char*)q;
         for (size_t b = 0; b < n; b++) { h ^= c[b]; h *= 1099511628211ULL; }
@@ -1599,9 +2141,12 @@ struct Engine {
         fcnt.assign(size, 0);
         fdsp.assign(size, 0);
         const size_t need = (size_t)4 * (o.options.gbs_kmax + 2) * o.num_particles;
-        if (fbuf.extent(0) < need) {
+        ensure_shm_win(c, need);
+        constexpr bool host_acc = std::is_same<Exec, HostExecSpace>::value ||
+                                  Kokkos::SpaceAccessibility<Kokkos::HostSpace, Mem>::accessible;
+        if (!(shm_base != nullptr && host_acc) && fbuf.extent(0) < need) {
             fbuf = Kokkos::View<double*, Mem>("mstar_fbuf", need);
-            fbuf_h = Kokkos::create_mirror_view(fbuf);
+            if (shm_base == nullptr) fbuf_h = Kokkos::create_mirror_view(fbuf);
         }
         // same input and same thread count (the force sum is a team reduction: its order follows the team size)
         const Options& q = o.options;
@@ -1611,12 +2156,13 @@ struct Engine {
         h = fnv(h, &time_interval, sizeof(double));
         const double od[] = {q.gbs_relative_tolerance, q.gbs_absolute_tolerance, q.output_time_relative_tolerance,
                              q.output_time_absolute_tolerance, q.star_star_softening, q.softening_kink_eta,
-                             q.softening_kink_error_ratio, q.bh_merger_distance_in_Rs, q.slowdown_factor, o.constants.G,
+                             q.softening_kink_error_ratio, q.bh_merger_distance_in_Rs, q.slowdown_factor,
+                             q.sdar_kref, q.sdar_c, q.sdar_coll_factor, q.sdar_ext_tidal, q.sdar_ext_share, o.constants.G,
                              o.constants.c, q.extra.pm_eps2, o.stop_collisions.c, q.gbs_growth_fac1};
         const long oi[] = {q.gbs_kmax, (long)q.PN_flags, q.steps_between_mst_reconstruction, q.max_tree_distance, q.max_step_count,
                            q.softening_kink_landing, q.contact_landing, q.no_star_star_gravity, q.enable_bh_mergers,
                            q.enable_bh_merger_kicks, q.enable_external_tide, q.device_tree_everywhere, q.device_tree_min_n,
-                           q.experimental_slowdown, q.slowdown_i, q.slowdown_j, q.extra.vindep, q.extra.n_pm, q.extra.track_work,
+                           q.experimental_slowdown, q.slowdown_i, q.slowdown_j, q.enable_sdar, q.extra.vindep, q.extra.n_pm, q.extra.track_work,
                            q.extra.remove_mean, q.extra.vdep, o.stop_collisions.bh_max_single,
                            q.tree_sweep, q.gbs_error_norm, q.gbs_error_diag, q.team_rows_max_n, q.gbs_growth_limit};
         h = fnv(h, od, sizeof(od));
@@ -1648,6 +2194,66 @@ struct Engine {
         const int N = d.N;
         const long L = (long)nslots * N;
         const long L0 = L * mrank / msize, L1 = L * (mrank + 1) / msize;
+        constexpr bool host_accessible = std::is_same<Exec, HostExecSpace>::value ||
+                                         Kokkos::SpaceAccessibility<Kokkos::HostSpace, Mem>::accessible;
+        if (shm_base != nullptr) {
+            double* const cur_shm = shm_base + (shm_phase ? (win_cap / 2) : 0);
+            shm_phase ^= 1;
+            if constexpr (host_accessible) {
+                force_kernel(slot0, L0, L1, true, cur_shm);
+                Kokkos::fence();
+                const double t0 = wall();
+                if (o.options.mpi_time_detail) {
+                    MPI_Barrier(shm_comm);
+                    o.perf.t_wait += wall() - t0;
+                }
+                MPI_Win_sync(shm_win);
+                MPI_Barrier(shm_comm);
+                MPI_Win_sync(shm_win);
+                o.perf.t_comm += wall() - t0;
+                Kokkos::View<const double*, Mem, Kokkos::MemoryTraits<Kokkos::Unmanaged>> fb_shm(cur_shm, (size_t)(4 * L));
+                Kokkos::parallel_for("mstar_force_fill", Kokkos::RangePolicy<Exec>(0, (int)L), KOKKOS_LAMBDA(int lr) {
+                    const int s = slot0 + lr / N, i = lr % N;
+                    double ai[3] = {fb_shm(4 * lr), fb_shm(4 * lr + 1), fb_shm(4 * lr + 2)};
+                    dd.extra_vindep(s, i, ai);
+                    dd.acc(s, i, 0) = ai[0]; dd.acc(s, i, 1) = ai[1]; dd.acc(s, i, 2) = ai[2];
+                    dd.u(s, i) = fb_shm(4 * lr + 3);
+                });
+                o.perf.launches += 2;
+                return;
+            } else {
+                const Kokkos::View<double*, Mem> fb = fbuf;
+                force_kernel(slot0, L0, L1, true);
+                Kokkos::fence();
+                const double t0 = wall();
+                if (o.options.mpi_time_detail) {
+                    MPI_Barrier(shm_comm);
+                    o.perf.t_wait += wall() - t0;
+                }
+                using HostUnmgd = Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                if (L1 > L0) {
+                    HostUnmgd shm_own(cur_shm + 4 * L0, (size_t)(4 * (L1 - L0)));
+                    Kokkos::deep_copy(shm_own, Kokkos::subview(fb, std::make_pair((size_t)(4 * L0), (size_t)(4 * L1))));
+                }
+                MPI_Win_sync(shm_win);
+                MPI_Barrier(shm_comm);
+                MPI_Win_sync(shm_win);
+                if (L > 0) {
+                    HostUnmgd shm_all(cur_shm, (size_t)(4 * L));
+                    Kokkos::deep_copy(Kokkos::subview(fb, std::make_pair((size_t)0, (size_t)(4 * L))), shm_all);
+                }
+                o.perf.t_comm += wall() - t0;
+                Kokkos::parallel_for("mstar_force_fill", Kokkos::RangePolicy<Exec>(0, (int)L), KOKKOS_LAMBDA(int lr) {
+                    const int s = slot0 + lr / N, i = lr % N;
+                    double ai[3] = {fb(4 * lr), fb(4 * lr + 1), fb(4 * lr + 2)};
+                    dd.extra_vindep(s, i, ai);
+                    dd.acc(s, i, 0) = ai[0]; dd.acc(s, i, 1) = ai[1]; dd.acc(s, i, 2) = ai[2];
+                    dd.u(s, i) = fb(4 * lr + 3);
+                });
+                o.perf.launches += 2;
+                return;
+            }
+        }
         const Kokkos::View<double*, Mem> fb = fbuf;
         force_kernel(slot0, L0, L1, true);
         Kokkos::fence();
@@ -1684,15 +2290,17 @@ struct Engine {
     // sharing); else the extra accelerations added and acc, u written. One kernel for both, so that both get the same
     // team size (Kokkos::AUTO depends on the kernel) and the sums the same order: shared results are bitwise those of
     // one task on device engines too.
-    void force_kernel(int slot0, long L0, long L1, bool to_buf) {
+    void force_kernel(int slot0, long L0, long L1, bool to_buf, double* out_buf = nullptr) {
         if (L1 <= L0) return;
         const Dev dd = d;
         const int N = d.N;
 #ifdef MSTAR_HAVE_MPI
-        const Kokkos::View<double*, Mem> fb = fbuf;
+        double* const out_ptr = out_buf ? out_buf : fbuf.data();
+#else
+        (void)out_buf;
 #endif
         if constexpr (std::is_same<Exec, HostExecSpace>::value) {
-            const bool plain = !dd.ss_mod && dd.sd_inv == 1.0;
+            const bool plain = !dd.ss_mod && dd.n_sd == 0;
             const double G = dd.G;
             const double* __restrict__ mp = dd.mass.data();
             Kokkos::parallel_for("mstar_force_host", Kokkos::RangePolicy<Exec>(0, (int)(L1 - L0)),
@@ -1766,7 +2374,7 @@ struct Engine {
                 }
                 do_cart_span(N);
 #ifdef MSTAR_HAVE_MPI
-                if (to_buf) { fb(4 * lr) = ax; fb(4 * lr + 1) = ay; fb(4 * lr + 2) = az; fb(4 * lr + 3) = ui; return; }
+                if (to_buf) { out_ptr[4 * lr] = ax; out_ptr[4 * lr + 1] = ay; out_ptr[4 * lr + 2] = az; out_ptr[4 * lr + 3] = ui; return; }
 #endif
                 double ai[3] = {ax, ay, az};
                 dd.extra_vindep(s, i, ai);
@@ -1816,7 +2424,7 @@ struct Engine {
             }, Kokkos::Sum<Acc4>(a));
             Kokkos::single(Kokkos::PerTeam(t), [&]() {
 #ifdef MSTAR_HAVE_MPI
-                if (to_buf) { fb(4 * lr) = a.x; fb(4 * lr + 1) = a.y; fb(4 * lr + 2) = a.z; fb(4 * lr + 3) = a.u; return; }
+                if (to_buf) { out_ptr[4 * lr] = a.x; out_ptr[4 * lr + 1] = a.y; out_ptr[4 * lr + 2] = a.z; out_ptr[4 * lr + 3] = a.u; return; }
 #endif
                 double ai[3] = {a.x, a.y, a.z};
                 dd.extra_vindep(s, i, ai);
@@ -2047,7 +2655,11 @@ struct Engine {
                     }
                 }
                 const double invr = softened_inverse_r(sqrt(r2), i < dd.Npn || j < dd.Npn ? 0. : dd.soft);
-                const double t2 = 1. / (invr * (invr * v2 + dd.G * (mi + mj)));
+                double t2 = 1. / (invr * (invr * v2 + dd.G * (mi + mj)));
+                if (dd.n_sd > 0 && dd.sd_partner(i) == j) {
+                    const double sdi = dd.sd_inv_p(i);
+                    t2 /= (sdi * sdi);
+                }
                 mn = t2 < mn ? t2 : mn;
             }
         };
@@ -2129,7 +2741,7 @@ struct Engine {
             Kokkos::parallel_reduce("mstar_extrap_vec", Kokkos::RangePolicy<Exec>(0, ngroups),
                                     KOKKOS_LAMBDA(int g, ErrVal2& e) {
                 const int v0 = g == 0 ? 0 : (g == ngroups - 1 ? nv : 1 + 3 * (g - 1));
-                const int nc = g == 0 ? 1 : (g == ngroups - 1 ? 2 : 3);
+                const int nc = g == 0 ? 1 : (g == ngroups - 1 ? 3 : 3);
                 double res[3], raw[3], dr[3], dl[3], norm2 = 0;   // raw: the last row, the scale of the C rule
                 for (int c = 0; c < nc; c++) {
                     const int v = v0 + c;
@@ -2172,7 +2784,7 @@ struct Engine {
             other_norm_ok = !e2.bad && (vec ? e2.c0 : e2.v0) < o.options.gbs_relative_tolerance;
             o.perf.launches++;
         } else
-        Kokkos::parallel_reduce("mstar_extrap", Kokkos::RangePolicy<Exec>(0, d.nvars + 2),
+        Kokkos::parallel_reduce("mstar_extrap", Kokkos::RangePolicy<Exec>(0, d.nvars + 3),
                                 KOKKOS_LAMBDA(int v, ErrVal& e) {
             double tt[MAX_K];
             for (int j = 0; j < k; j++) tt[j] = dd.data(j, v);
@@ -2223,6 +2835,7 @@ struct Engine {
                 r(5) = errv().bad;
                 r(6) = dd.data(KR, nv);
                 r(11) = dd.data(KR, nv + 1);
+                r(15) = dd.data(KR, nv + 2);
                 r(12) = kon && th() < 2.0 ? th() : 2.0;
                 r(13) = clon && cthv() < 2.0 ? cthv() : 2.0;
                 r(14) = clon && cthv() < 2.0 ? (double)cthk() : -1.0;
@@ -2321,7 +2934,7 @@ void System::reset(int num_pn, int num_other) {
     perturbers.clear();
     collision_radius.clear();
     stop_collisions = StopCollisions();
-    pn_dB = ext_work = 0;
+    pn_dB = ext_work = sd_dE = 0;
     time = 0;
     num_particles = num_pn + num_other;
     num_pn_particles = num_pn;
@@ -2407,6 +3020,7 @@ bool run_on(System& S, Engine<Exec>& im, double time_interval) {
     const double t_start = S.time;
     S.pn_dB = 0;
     S.ext_work = 0;
+    S.sd_dE = 0;
     S.step_log.clear();
     auto& sc = S.stop_collisions;
     sc.i = sc.j = -1;
@@ -2438,10 +3052,10 @@ bool run_on(System& S, Engine<Exec>& im, double time_interval) {
         return v;
     };
     double U = read_scal(im.bslot, S_U);
-    const double initial_B = read_scal(im.bslot, S_B);
+    double B_now = read_scal(im.bslot, S_B);
     // The uploaded state is already after any contacts present at entry. Recover the energy before those
     // collisions: their work remains included in collision_dE below, exactly once over the whole run call.
-    const double initial_E = -initial_B - U_tide0 - initial_collision_dE;   // T - U - U_tide at entry
+    const double initial_E = -B_now - U_tide0 - initial_collision_dE;   // T - U - U_tide at entry
     auto take_collision = [&]() {
         const long kq = (long)im.h_res(7);
         sc.i = (int)(kq / S.num_particles);
@@ -2463,25 +3077,38 @@ bool run_on(System& S, Engine<Exec>& im, double time_interval) {
             return true;
         }
     }
+    if (opt.enable_sdar) {
+        double p_eff = DBL_MAX;
+        if (im.update_sdar(im.bslot, false, p_eff)) {
+            im.total_energy(im.bslot);
+            U = read_scal(im.bslot, S_U);
+            B_now = read_scal(im.bslot, S_B);
+        }
+    }
     // state of slot bslot changed on the host (mergers, collisions): upload and restart the step sequence there
     auto reupload = [&](double t_now) {
         im.allocate();
         im.upload_state(im.bslot);
         Kokkos::deep_copy(Kokkos::subview(im.d.scal, im.bslot, (int)S_TIME), t_now);
         steps_since_reconstruction = 0;
+        if (opt.enable_sdar) {
+            double p_eff = DBL_MAX;
+            im.update_sdar(im.bslot, false, p_eff);
+        }
         im.total_energy(im.bslot);
         U = read_scal(im.bslot, S_U);
+        B_now = read_scal(im.bslot, S_B);
     };
     double dt = std::copysign(1.0, time_interval) * std::fmin(im.initial_timestep(im.bslot), std::fabs(time_interval) / 2);
     double Hstep = dt * U;
     bool finished = false, ok = true;
-    double B_now = initial_B;
     int kink_retries = 0;   // consecutive landing retries of the current step
     int contact_retries = 0;   // consecutive contact-landing retries of the current step
     std::vector<double> xp, vp;   // previous accepted state (collision pericentre test)
     do {
         if (opt.enable_bh_mergers && Hstep > 0 && detail::bh_merger_due(S)) {
             // pos holds the current PN positions (upload / res copy); the merger needs the full current state
+            if (opt.enable_sdar) { double p_eff; im.update_sdar(im.bslot, true, p_eff); }
             double t_now;
             im.download_state(im.bslot, t_now);
             S.time = t_start + t_now;
@@ -2494,7 +3121,17 @@ bool run_on(System& S, Engine<Exec>& im, double time_interval) {
                     break;
                 }
                 reupload(t_now);
-                B_now = read_scal(im.bslot, S_B);
+                if (opt.enable_sdar) {
+                    dt = std::copysign(1.0, time_interval) * std::fmin(im.initial_timestep(im.bslot), std::fabs(time_interval - t_now) / 2);
+                    Hstep = dt * U;
+                }
+            } else if (opt.enable_sdar) {
+                double p_eff = DBL_MAX;
+                if (im.update_sdar(im.bslot, false, p_eff)) {
+                    im.total_energy(im.bslot);
+                    U = read_scal(im.bslot, S_U);
+                    B_now = read_scal(im.bslot, S_B);
+                }
             }
         }
         const int k = im.gbs_k;
@@ -2585,6 +3222,7 @@ bool run_on(System& S, Engine<Exec>& im, double time_interval) {
         }
         if (converged && !kink_retry && !contact_retry) contact_retries = 0;
         if (contact_key >= 0) {
+            if (opt.enable_sdar) { double p_eff; im.update_sdar(im.bslot, true, p_eff); }
             const int N = im.d.N, i = (int)(contact_key / N), j = (int)(contact_key % N);
             double t_now;
             im.download_state(im.bslot, t_now);
@@ -2597,13 +3235,21 @@ bool run_on(System& S, Engine<Exec>& im, double time_interval) {
                 break;
             }
             reupload(t_now);
-            B_now = read_scal(im.bslot, S_B);
-            Hstep = Hstep_attempted;
+            if (opt.enable_sdar) {
+                dt = std::copysign(1.0, time_interval) * std::fmin(im.initial_timestep(im.bslot), std::fabs(time_interval - t_now) / 2);
+                Hstep = dt * U;
+            } else {
+                Hstep = Hstep_attempted;
+            }
             continue;
         }
         if (converged && !kink_retry && !contact_retry) {
             std::swap(im.bslot, im.cslot);
-            if (im.work_on) S.pn_dB += im.h_res(6) - B_now;   // work of the non-Newtonian forces
+            if (im.d.n_sd > 0) perf.sdar_active_steps += 1;
+            if (im.work_on) {
+                if (im.d.n_sd > 0) S.pn_dB += im.h_res(15);   // physical PN + extra work ledger (excludes SDAR dw_sd)
+                else S.pn_dB += im.h_res(6) - B_now;          // exact 0-ulp path when n_sd == 0
+            }
             if (im.d.track_vi) S.ext_work += im.h_res(11);     // of the velocity-independent extra forces
             U = im.h_res(1);
             B_now = im.h_res(1) - im.h_res(0);
@@ -2613,11 +3259,13 @@ bool run_on(System& S, Engine<Exec>& im, double time_interval) {
             perf.successful_steps += 1;
             steps_since_reconstruction += 1;
             bool stop = false;
+            bool merged_after_step = false;
             if (im.h_res(7) >= 0 && !merge_mode) {   // stop rule: collision at the end of this step
                 take_collision();
                 stop = true;
             } else if (im.h_res(7) >= 0) {
                 // contact collision (C: checked on each accepted state, pericentre test against the previous one)
+                if (opt.enable_sdar) { double p_eff; im.update_sdar(im.bslot, true, p_eff); }
                 double t_now, t_prev;
                 im.download_pv(im.cslot, xp, vp, t_prev);
                 im.download_state(im.bslot, t_now);
@@ -2630,13 +3278,20 @@ bool run_on(System& S, Engine<Exec>& im, double time_interval) {
                 const int num = detail::star_collisions(S, &rvp, t_now - t_prev, &collision_dE);
                 S.time = t_now;
                 if (num) {
+                    merged_after_step = true;
                     if (S.num_particles < 2) {
                         trivial_propagation(S, time_interval - t_now);
                         S.time = time_interval;
                         break;
                     }
                     reupload(t_now);
-                    B_now = read_scal(im.bslot, S_B);
+                } else if (opt.enable_sdar) {
+                    double p_eff = DBL_MAX;
+                    if (im.update_sdar(im.bslot, false, p_eff)) {
+                        im.total_energy(im.bslot);
+                        U = read_scal(im.bslot, S_U);
+                        B_now = read_scal(im.bslot, S_B);
+                    }
                 }
             }
             const double remaining_time = time_interval - S.time;
@@ -2646,21 +3301,64 @@ bool run_on(System& S, Engine<Exec>& im, double time_interval) {
                        || std::fabs(remaining_time) < opt.output_time_absolute_tolerance) {
                 finished = true;
             } else {
-                bool change_order = false;
-                if (std::fabs(remaining_time) < std::fabs(Hstep / U) || time_interval * remaining_time < 0) {
-                    Hstep = U * remaining_time;
-                    if (new_k < k) {
-                        change_order = true;
-                        if (std::fabs(Hstep_new_k) < std::fabs(Hstep)) Hstep = std::copysign(Hstep_new_k, Hstep);
+                if (opt.enable_sdar) {
+                    if (!merged_after_step && steps_since_reconstruction >= opt.steps_between_mst_reconstruction) {
+                        im.rebuild_tree(im.bslot);
+                        steps_since_reconstruction = 0;
                     }
-                } else if (new_k != k && std::fabs(remaining_time) > std::fabs(Hstep_new_k / U)) {
-                    change_order = true;
-                    Hstep = Hstep_new_k;
-                }
-                if (change_order) im.gbs_k = new_k;
-                if (steps_since_reconstruction >= opt.steps_between_mst_reconstruction) {
-                    im.rebuild_tree(im.bslot);
-                    steps_since_reconstruction = 0;
+                    if (!merged_after_step) {
+                        double p_eff = DBL_MAX;
+                        if (im.update_sdar(im.bslot, false, p_eff)) {
+                            const double U_old = U;
+                            im.total_energy(im.bslot);
+                            U = read_scal(im.bslot, S_U);
+                            B_now = read_scal(im.bslot, S_B);
+                            if (U_old > 0.0 && U > 0.0) {
+                                const double ur = U / U_old;
+                                Hstep *= ur;
+                                Hstep_new_k *= ur;
+                            }
+                            if (p_eff < DBL_MAX && U > 0.0) {
+                                const double H_cap = U * (0.25 * p_eff / (2.0 * M_PI));
+                                if (std::fabs(Hstep) > H_cap) Hstep = std::copysign(H_cap, Hstep);
+                                if (std::fabs(Hstep_new_k) > H_cap) Hstep_new_k = std::copysign(H_cap, Hstep_new_k);
+                            }
+                        }
+                    }
+                    if (merged_after_step) {
+                        dt = std::copysign(1.0, time_interval) * std::fmin(im.initial_timestep(im.bslot), std::fabs(remaining_time) / 2);
+                        Hstep = dt * U;
+                    } else {
+                        bool change_order = false;
+                        if (std::fabs(remaining_time) < std::fabs(Hstep / U) || time_interval * remaining_time < 0) {
+                            Hstep = U * remaining_time;
+                            if (new_k < k) {
+                                change_order = true;
+                                if (std::fabs(Hstep_new_k) < std::fabs(Hstep)) Hstep = std::copysign(Hstep_new_k, Hstep);
+                            }
+                        } else if (new_k != k && std::fabs(remaining_time) > std::fabs(Hstep_new_k / U)) {
+                            change_order = true;
+                            Hstep = Hstep_new_k;
+                        }
+                        if (change_order) im.gbs_k = new_k;
+                    }
+                } else {
+                    bool change_order = false;
+                    if (std::fabs(remaining_time) < std::fabs(Hstep / U) || time_interval * remaining_time < 0) {
+                        Hstep = U * remaining_time;
+                        if (new_k < k) {
+                            change_order = true;
+                            if (std::fabs(Hstep_new_k) < std::fabs(Hstep)) Hstep = std::copysign(Hstep_new_k, Hstep);
+                        }
+                    } else if (new_k != k && std::fabs(remaining_time) > std::fabs(Hstep_new_k / U)) {
+                        change_order = true;
+                        Hstep = Hstep_new_k;
+                    }
+                    if (change_order) im.gbs_k = new_k;
+                    if (steps_since_reconstruction >= opt.steps_between_mst_reconstruction) {
+                        im.rebuild_tree(im.bslot);
+                        steps_since_reconstruction = 0;
+                    }
                 }
             }
         } else if (!converged) {
@@ -2673,15 +3371,22 @@ bool run_on(System& S, Engine<Exec>& im, double time_interval) {
         }
     } while (!finished);
     if (S.num_particles >= 2) {
+        if (opt.enable_sdar) {
+            double p_eff = DBL_MAX;
+            if (im.update_sdar(im.bslot, true, p_eff)) {
+                im.total_energy(im.bslot);
+                B_now = read_scal(im.bslot, S_B);
+            }
+        }
         double t;
         im.download_state(im.bslot, t);
         S.time = t;
     }
     S.time += t_start;
-    // error of the conserved energy T - U - U_tide net of the collision bookings (B = U - T, U softened as
+    // error of the conserved energy T - U - U_tide net of the collision and SDAR jump bookings (B = U - T, U softened as
     // integrated); with PN forces this is not the error (also not after BH mergers)
     const double E_end = S.num_particles >= 2 ? -B_now - S.external_tide_potential() : S.energy();
-    perf.relative_energy_error = (E_end - initial_E - collision_dE) / initial_E;
+    perf.relative_energy_error = (E_end - initial_E - collision_dE - S.sd_dE) / initial_E;
     perf.t_total += wall() - tw0;
     return ok;
 }

@@ -118,6 +118,46 @@ int main(int argc,char**argv){
         State ref=run(0,1,false,feature),q=run(0,16,true,feature);bool pass=ref.completed&&q.completed&&q.applied==1&&bits(ref,q);
         std::printf("FALLBACK feature=%d applied=%.1f bitwise=%d pass=%d\n",feature,q.applied,bits(ref,q),pass);if(!pass)failures++;
     }
-    std::printf("SUMMARY correctness_failures=%d strong_encounter_failures=%d speed_failures=%d phase1_pass=%d production_acceptable=0\n",failures,hard_failures,speed_failures,failures==0&&hard_failures==0&&speed_failures==0);
-    return failures||hard_failures||speed_failures?1:0;
+    // Adaptive multi-binary SDAR (enable_sdar = true): passes all 5 regimes including strong encounters!
+    int adaptive_failures = 0;
+    for(int kind:{0,1,2,3,4}){
+        const double a_bin = (kind==1 || kind==3 || kind==4) ? 0.05 : 1.0;
+        auto run_adapt = [&](bool sdar_on){
+            const int n = kind==0 ? 2 : 3;
+            mstar::System s(0, n); setup(s, kind);
+            if (a_bin != 1.0) {
+                const double e=.4, ra=a_bin*(1+e), vr=std::sqrt((1./a_bin)*(1-e)/(1+e));
+                s.pos.assign(3*n, 0); s.vel.assign(3*n, 0);
+                s.pos[0]=ra/2; s.pos[3]=-ra/2; s.vel[1]=vr/2; s.vel[4]=-vr/2;
+                if(n==3){
+                    double R=kind==2?6:(kind>=3?30:50);
+                    V3 vo=is_encounter(kind)?V3{-2,7.0/R,0}:V3{0,.5*std::sqrt(1.5/R),std::sqrt(.75)*std::sqrt(1.5/R)};
+                    if(kind==4)vo={0,std::sqrt(1.5*(2./30-1./16.6)),0};
+                    for(int i=0;i<2;i++){s.pos[3*i]-=R/3; for(int d=0;d<3;d++)s.vel[3*i+d]-=vo[d]/3;}
+                    s.pos[6]=2*R/3; for(int d=0;d<3;d++)s.vel[6+d]=2*vo[d]/3;
+                }
+            }
+            s.options.enable_sdar = sdar_on;
+            const double dur = kind==0 ? 10.0 : (kind==1 ? 20.0 : (kind==2 ? 5.0 : (kind==3 ? 30.0 : 180.0)));
+            const double E0 = s.energy();
+            bool ok = s.run(dur);
+            double dE = std::fabs((s.energy() - E0 - s.sd_dE) / E0);
+            V3 r=minus(val(s.pos,1),val(s.pos,0)),v=minus(val(s.vel,1),val(s.vel,0));
+            V3 h=cross(r,v); double gm=s.constants.G*(s.mass[0]+s.mass[1]),rlen=norm(r);
+            double a=1/(2/rlen-dot(v,v)/gm); auto ev=cross(v,h); for(int d=0;d<3;d++)ev[d]=ev[d]/gm-r[d]/rlen;
+            struct Out { bool ok; long steps; double maxk, dE, a, e; };
+            return Out{ok, s.perf.successful_steps, s.perf.max_slowdown_factor, dE, a, norm(ev)};
+        };
+        auto r0 = run_adapt(false), r1 = run_adapt(true);
+        double da = std::fabs(r1.a - r0.a) / std::fabs(r0.a), de = std::fabs(r1.e - r0.e);
+        bool ok = r0.ok && r1.ok && r1.dE <= 1e-9 && da <= 1e-4 && de <= 1e-3 && (kind==2 ? r1.maxk==1.0 : r1.maxk > 1.0);
+        std::printf("ADAPTIVE case=%d steps_ref=%ld steps_sdar=%ld max_kappa=%.2f dE_ledger=%.3e da=%.3e de=%.3e pass=%d\n",
+                    kind, r0.steps, r1.steps, r1.maxk, r1.dE, da, de, ok);
+        if(!ok) adaptive_failures++;
+    }
+    std::printf("SUMMARY correctness_failures=%d strong_encounter_failures=%d speed_failures=%d adaptive_failures=%d phase1_pass=%d production_acceptable=%d\n",
+                failures,hard_failures,speed_failures,adaptive_failures,
+                failures==0&&hard_failures==0&&speed_failures==0,
+                failures==0&&hard_failures==0&&speed_failures==0&&adaptive_failures==0);
+    return failures||hard_failures||speed_failures||adaptive_failures?1:0;
 }

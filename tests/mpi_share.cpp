@@ -97,11 +97,12 @@ Result integrate(int npn, int nother, const Setup& setup, double T, int min_n, i
     r.d.insert(r.d.end(), S.vel.begin(), S.vel.end());
     r.d.insert(r.d.end(), S.spin.begin(), S.spin.end());
     r.d.insert(r.d.end(), S.collision_radius.begin(), S.collision_radius.end());
-    for (double x : {S.time, S.perf.relative_energy_error, S.perf.total_work, S.pn_dB, S.ext_work, S.stop_collisions.r_sep, S.stop_collisions.r_coll}) r.d.push_back(x);
+    for (double x : {S.time, S.perf.relative_energy_error, S.perf.total_work, S.pn_dB, S.ext_work, S.sd_dE,
+                     S.perf.max_slowdown_factor, S.stop_collisions.r_sep, S.stop_collisions.r_coll}) r.d.push_back(x);
     for (const auto& m : S.mergers)
         for (double x : {m.t_merger, m.m1, m.m2, m.m_remnant, m.v_kick, m.dE_collision}) r.d.push_back(x);
     r.l = {ok, S.num_particles, S.num_pn_particles, S.perf.successful_steps, S.perf.failed_steps, S.perf.kink_landings,
-           S.perf.contact_landings, (long)S.mergers.size(), S.stop_collisions.i, S.stop_collisions.j, S.stop_collisions.type};
+           S.perf.contact_landings, S.perf.sdar_active_steps, (long)S.mergers.size(), S.stop_collisions.i, S.stop_collisions.j, S.stop_collisions.type};
     for (const auto& m : S.mergers) { r.l.push_back(m.extra_index1); r.l.push_back(m.extra_index2); r.l.push_back(m.is_collision); }
     for (int i = 0; i < S.num_particles; i++) r.l.push_back(S.extra_index[i]);
     return r;
@@ -121,8 +122,8 @@ void check(const mstar::MpiSession& mpi, const char* name, int npn, int nother, 
     const bool ok = a.same(b) && a.same(c) && a.same(d) && a.tasks == 1 && shared && d.tasks == b.tasks && expect(a);
     if (!ok) g_fail++;
     if (mpi.rank == 0 || !ok)
-        std::printf("[%s] rank %d %-14s N %d steps %ld + %ld failed, mergers %ld, kink %ld, contact %ld, tasks %d, bitwise shared %s, sweep %s, both %s, HASH %s %016llx\n",
-                    ok ? "  OK  " : "FAILED", mpi.rank, name, npn + nother, a.l[3], a.l[4], a.l[7], a.l[5], a.l[6], b.tasks,
+        std::printf("[%s] rank %d %-16s N %d steps %ld + %ld failed, mergers %ld, kink %ld, contact %ld, tasks %d, bitwise shared %s, sweep %s, both %s, HASH %s %016llx\n",
+                    ok ? "  OK  " : "FAILED", mpi.rank, name, npn + nother, a.l[3], a.l[4], a.l[8], a.l[5], a.l[6], b.tasks,
                     a.same(b) ? "equal" : "DIFFERENT", a.same(c) ? "equal" : "DIFFERENT", a.same(d) ? "equal" : "DIFFERENT", name,
                     (unsigned long long)a.hash());
     std::fflush(stdout);
@@ -144,7 +145,7 @@ int main(int argc, char** argv) {
         head_on(S, 2, 3, 0.02, 2.0);
         S.collision_radius.assign(150, 1e-5);
         S.collision_radius[2] = S.collision_radius[3] = 2e-3;
-    }, 0.02, -1, [](const Result& r) { return r.l[7] >= 1 && r.l[1] < 150; });
+    }, 0.02, -1, [](const Result& r) { return r.l[8] >= 1 && r.l[1] < 150; });
 
     // softened star-star forces (kink landings) and an external tide (its acceleration is applied by every task)
     check(mpi, "soft_tide160", 0, 160, [](mstar::System& S) {
@@ -178,7 +179,20 @@ int main(int argc, char** argv) {
         head_on(S, 5, 6, 0.02, 2.0);
         S.stop_collisions.radius.assign(140, 1e-5);
         S.stop_collisions.radius[5] = S.stop_collisions.radius[6] = 2e-3;
-    }, 0.02, -1, [](const Result& r) { return r.l[8] == 5 && r.l[9] == 6; });
+    }, 0.02, -1, [](const Result& r) { return r.l[9] == 5 && r.l[10] == 6; });
+
+    // adaptive multi-binary SDAR: 160-body cluster with 2 hard binaries (kappa > 1 active steps + jump ledger)
+    check(mpi, "adaptive_sdar160", 0, 160, [](mstar::System& S) {
+        cluster(S, 19, 1e-4, 0.01);
+        const double a2 = 2e-4, m2 = 0.008, vc2 = std::sqrt(S.constants.G * 2 * m2 / a2);
+        const double x2[3] = {-0.35 - 0.5 * a2, -0.25, 0.15}, x3[3] = {-0.35 + 0.5 * a2, -0.25, 0.15};
+        const double v2[3] = {-0.02, 0, -0.5 * vc2}, v3[3] = {-0.02, 0, 0.5 * vc2};
+        S.set_particle(2, m2, x2, v2);
+        S.set_particle(3, m2, x3, v3);
+        double cp[3], cv[3];
+        S.into_com_frame(cp, cv);
+        S.options.enable_sdar = true;
+    }, 0.02, -1, [](const Result& r) { return r.l[7] >= 1 && r.d[r.d.size() - 3] > 1.0; });
 
     // below team_rows_max_n: the shared run takes the staged path, compared with the staged path of one task ...
     check(mpi, "small40_staged", 0, 40, [](mstar::System& S) { cluster(S, 17, 1e-3, 0.02); }, 0.05, 0, any);

@@ -91,7 +91,7 @@ struct Options {
     // ---- this library
     ExtraForces extra;                              // extra forces (off)
     bool host_engine = false;                       // run on the host execution space (small groups in GPU builds)
-    int team_rows_max_n = 48;                       // host engine: N <= this runs every GBS row inside one team
+    int team_rows_max_n = 24;                       // host engine: N <= this runs every GBS row inside one team
     int team_rows_max_n_device = 0;                 // device engine: the same (A100: the staged path is faster)
     int device_tree_min_n = 256;                    // device engine: the MST on the device from this size
     bool device_tree_everywhere = false;            // tests: the team MST on the host engine too
@@ -122,6 +122,13 @@ struct Options {
     bool experimental_slowdown = false;
     int slowdown_i = 0, slowdown_j = 1;
     double slowdown_factor = 1;
+    // Adaptive multi-binary tidal-perturbation slow-down (Wang, Nitadori & Makino 2020 SDAR)
+    bool enable_sdar = false;
+    double sdar_kref = 1e-6;             // target slowed tidal perturbation ratio gamma_sd = kappa * gamma <= sdar_kref
+    double sdar_c = 0.1;                 // c.o.m. orbital-timescale cap factor: kappa_max = sdar_c * |R_cm| / (P_bin * |V_cm|)
+    double sdar_coll_factor = 2.0;       // do not slow binaries with r_peri <= sdar_coll_factor * r_coll
+    double sdar_ext_tidal = 0;           // outside tidal perturbation sum m_k / d_k^3 when not integrated via extra
+    double sdar_ext_share = 0;           // outside tidal energy-swing budget per orbit (0: off)
 };
 
 // ketju_natural_constants, with KETJU's defaults (ketju_default_natural_constants: GADGET units, 1e10 Msun, kpc, km/s)
@@ -135,6 +142,8 @@ struct PerformanceCounters {
     long failed_steps_other_norm = 0;   // Options::gbs_error_diag: failed steps within tolerance by the other
                                         // gbs_error_norm rule
     double applied_slowdown_factor = 1; // actual factor of the last run, 1 for the ordinary/fallback path
+    double max_slowdown_factor = 1;     // peak slow-down factor kappa across all binaries and steps of the last run()
+    long sdar_active_steps = 0;         // accepted steps with at least one slowed binary (kappa > 1)
     long kink_landings = 0;             // steps repeated to land on a softening-kernel break point
     long contact_landings = 0;          // steps repeated to land on a contact (Options::contact_landing)
     double total_work = 0;              // ~ number of force evaluations (KETJU's step_total_work sum)
@@ -219,6 +228,10 @@ class System {
     // velocity-independent extra forces together; ext_work is the work of the velocity-independent extra forces (the
     // external tide and the perturbers included) alone. Zero without such forces.
     double pn_dB = 0, ext_work = 0;
+    // SDAR slow-down energy jumps (enable_sdar): accumulated delta H_sd = H_sd(kappa') - H_sd(kappa) across entry,
+    // step-boundary kappa updates, collisions/mergers and exit un-slowing back to kappa = 1 (reset at start of run()).
+    // Physical energy change minus (pn_dB/ext_work + collision dE + sd_dE) is the integration error.
+    double sd_dE = 0;
     // Options::log_steps: per GBS step attempt of the last run() 5 values: order k, fictitious step H, error / tolerance
     // (e0 of the rule in use), accepted (1 / 0), the order chosen for the next step
     std::vector<double> step_log;

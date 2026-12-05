@@ -1,0 +1,7 @@
+# Pass thresholds fixed before running: round-off on double-precision identities.
+1e-14 0 finite primal SDAR Hamiltonian & drift/force
+1e-14 (1) canonical drift: v_i + dv_sd,i = dT_sd/dp_i
+1e-14 (2) conservative force: F_i = -dU_sd/dx_i
+1e-14 (3) MST edge drift matches vertex drift difference
+1e-15 (4) Galilean boost invariance of edge drift & forces
+1e-14 (5) kappa transition jump identity: H_sd(k2)-H_sd(k1)
