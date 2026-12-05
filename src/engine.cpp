@@ -118,8 +118,11 @@ struct DevT {
     double G = 1, c = 1;
     V<double*> mass;
     V<int*> parent, etp, level, path_off, path_edge, ehi, elo;
+    V<int*> prox_off, prox_nbr, prox_len;           // sparse MST proximity table (j <= Nd edges from i)
+    V<int**> prox_ep;                               // (prox_tot, MAX_ND): signed edge encoding (+(e+1) or -(e+1))
     V<double**> scal, root_s;                       // (slots, 4), (slots, 9)
     V<double***> epos, evel, eaux;                  // (slots, E, 3)
+    V<double**> posx, posy, posz;                   // (slots, N) SoA Cartesian coords for SIMD/coalesced force loops
     V<double***> pos, vel, acc;                     // (slots, N, 3)
     V<double**> u;                                  // (slots, N)
     V<double***> spin, aspin, sder;                 // (slots, max(Npn, 1), 3)
@@ -320,6 +323,7 @@ struct DevT {
             for (int k = 0; k < 3; k++) x[k] = x[k] + epos(s, e, k);
         }
         for (int k = 0; k < 3; k++) pos(s, v, k) = x[k];
+        posx(s, v) = x[0]; posy(s, v) = x[1]; posz(s, v) = x[2];
     }
     // which: R_VEL (physical, into vel or pnv) or R_AUX (into pnv)
     KOKKOS_INLINE_FUNCTION void vertex_vel(int s, int v, int which, double* out) const {
@@ -336,10 +340,16 @@ struct DevT {
     // repeats the additions of the root-to-vertex path sum in the same order, so the values are bitwise the same.
     // Serial (one member of the team): O(N) instead of O(N depth).
     KOKKOS_INLINE_FUNCTION void sweep_pos(int s) const {
-        for (int k = 0; k < 3; k++) pos(s, root, k) = root_s(s, R_POS + k);
+        const double rx = root_s(s, R_POS), ry = root_s(s, R_POS + 1), rz = root_s(s, R_POS + 2);
+        pos(s, root, 0) = rx; pos(s, root, 1) = ry; pos(s, root, 2) = rz;
+        posx(s, root) = rx; posy(s, root) = ry; posz(s, root) = rz;
         for (int e = 0; e < E; e++) {
             const int v = ehi(e), q = elo(e);
-            for (int k = 0; k < 3; k++) pos(s, v, k) = pos(s, q, k) + epos(s, e, k);
+            const double vx = pos(s, q, 0) + epos(s, e, 0);
+            const double vy = pos(s, q, 1) + epos(s, e, 1);
+            const double vz = pos(s, q, 2) + epos(s, e, 2);
+            pos(s, v, 0) = vx; pos(s, v, 1) = vy; pos(s, v, 2) = vz;
+            posx(s, v) = vx; posy(s, v) = vy; posz(s, v) = vz;
         }
     }
     KOKKOS_INLINE_FUNCTION void sweep_vel(int s, const V<double***>& out) const {
@@ -359,6 +369,7 @@ struct DevT {
         });
         Kokkos::parallel_for(Kokkos::TeamThreadRange(t, N), [&](int i) {
             for (int k = 0; k < 3; k++) { pos(to, i, k) = pos(from, i, k); vel(to, i, k) = vel(from, i, k); }
+            posx(to, i) = posx(from, i); posy(to, i) = posy(from, i); posz(to, i) = posz(from, i);
         });
         Kokkos::parallel_for(Kokkos::TeamThreadRange(t, Npn), [&](int i) {
             for (int k = 0; k < 3; k++) spin(to, i, k) = spin(from, i, k);
@@ -431,10 +442,30 @@ struct DevT {
     KOKKOS_INLINE_FUNCTION void team_force(const Team& t, int s) const {
         Kokkos::parallel_for(Kokkos::TeamThreadRange(t, N), [&](int i) {
             double a[3] = {0, 0, 0}, ui = 0;
+            const double xi0 = posx(s, i), xi1 = posy(s, i), xi2 = posz(s, i);
+            const int pbeg = prox_off(i), pend = prox_off(i + 1);
+            int p = pbeg;
             for (int j = 0; j < N; j++) {
                 if (j == i) continue;
-                double dr[3];
-                const double r2 = separation(s, i, j, dr);
+                double dr[3], r2;
+                while (p < pend && prox_nbr(p) < j) p++;
+                if (p < pend && prox_nbr(p) == j) {
+                    const int d = prox_len(p);
+                    double d0 = 0, d1 = 0, d2 = 0;
+                    for (int l = 0; l < d; l++) {
+                        const int code = prox_ep(p, l);
+                        const int e = (code > 0 ? code : -code) - 1;
+                        const double sg = code > 0 ? 1.0 : -1.0;
+                        d0 += sg * epos(s, e, 0); d1 += sg * epos(s, e, 1); d2 += sg * epos(s, e, 2);
+                    }
+                    dr[0] = d0; dr[1] = d1; dr[2] = d2;
+                    r2 = d0 * d0 + d1 * d1 + d2 * d2;
+                    p++;
+                } else {
+                    const double d0 = posx(s, j) - xi0, d1 = posy(s, j) - xi1, d2 = posz(s, j) - xi2;
+                    dr[0] = d0; dr[1] = d1; dr[2] = d2;
+                    r2 = d0 * d0 + d1 * d1 + d2 * d2;
+                }
                 double invr, Ginvr3;
                 if (!pair_kernel(i, j, r2, invr, Ginvr3)) continue;
                 const double mj = mass(j);
@@ -1086,6 +1117,7 @@ struct Engine {
         d.etp = V<int*>("mstar_etp", N);
         d.level = V<int*>("mstar_level", N);
         d.path_off = V<int*>("mstar_poff", N + 1);
+        d.prox_off = V<int*>("mstar_pxoff", N + 1);
         d.ehi = V<int*>("mstar_ehi", E);
         d.elo = V<int*>("mstar_elo", E);
         d.scal = V<double**>("mstar_scal", slots, NSCAL);
@@ -1094,6 +1126,9 @@ struct Engine {
         d.evel = V<double***>("mstar_evel", slots, E, 3);
         d.eaux = V<double***>("mstar_eaux", slots, E, 3);
         d.pos = V<double***>("mstar_pos", slots, N, 3);
+        d.posx = V<double**>("mstar_posx", slots, N);
+        d.posy = V<double**>("mstar_posy", slots, N);
+        d.posz = V<double**>("mstar_posz", slots, N);
         d.vel = V<double***>("mstar_vel", slots, N, 3);
         d.acc = V<double***>("mstar_acc", slots, N, 3);
         d.u = V<double**>("mstar_u", slots, N);
@@ -1195,6 +1230,7 @@ struct Engine {
         up_i(d.path_edge, h_pe, (int)h_pe.size());
         up_i(d.ehi, h_ehi, N - 1);
         up_i(d.elo, h_elo, N - 1);
+        build_prox_table(h_parent.data(), h_etp.data(), h_level.data());
         {
             auto se = Kokkos::subview(d.epos, s, Kokkos::ALL, Kokkos::ALL);
             auto sv = Kokkos::subview(d.evel, s, Kokkos::ALL, Kokkos::ALL);
@@ -1232,6 +1268,16 @@ struct Engine {
         Kokkos::deep_copy(sp, hp);
         Kokkos::deep_copy(sv, hv);
         Kokkos::deep_copy(ss, hs);
+        {
+            auto sx = Kokkos::subview(d.posx, s, Kokkos::ALL);
+            auto sy = Kokkos::subview(d.posy, s, Kokkos::ALL);
+            auto sz = Kokkos::subview(d.posz, s, Kokkos::ALL);
+            auto hx = Kokkos::create_mirror_view(sx);
+            auto hy = Kokkos::create_mirror_view(sy);
+            auto hz = Kokkos::create_mirror_view(sz);
+            for (int i = 0; i < N; i++) { hx(i) = o.pos[3 * i]; hy(i) = o.pos[3 * i + 1]; hz(i) = o.pos[3 * i + 2]; }
+            Kokkos::deep_copy(sx, hx); Kokkos::deep_copy(sy, hy); Kokkos::deep_copy(sz, hz);
+        }
         Kokkos::deep_copy(Kokkos::subview(d.scal, s, (int)S_TIME), 0.0);
         Kokkos::deep_copy(Kokkos::subview(d.scal, s, (int)S_W), 0.0);
         const bool merge_on = (int)o.collision_radius.size() == N;
@@ -1404,7 +1450,98 @@ struct Engine {
             Kokkos::View<int*, Kokkos::HostSpace> hpe(h_pe.data(), h_pe.size());
             Kokkos::deep_copy(Kokkos::subview(d.path_edge, std::make_pair((size_t)0, h_pe.size())), hpe);
         }
+        auto he = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d.etp);
+        build_prox_table(hp.data(), he.data(), hl.data());
         o.perf.t_mst += wall() - t0;
+    }
+
+    // Build sparse MST proximity CSR table on host once per MST rebuild (every 10 steps) so force kernels skip
+    // parent/level pointer chasing on ~98% of O(N^2) pairs with 0-ulp bitwise identity.
+    void build_prox_table(const int* par, const int* etp, const int* lev) {
+        const int N = o.num_particles, Nd = d.Nd;
+        auto host_prox = [&](int v1, int v2, int& dist, int* path, int* sign) -> bool {
+            if (Nd <= 0 || std::abs(lev[v1] - lev[v2]) > Nd) return false;
+            if (Nd == 1) {
+                if (std::abs(lev[v1] - lev[v2]) == 1) {
+                    if (par[v2] == v1) { dist = 1; sign[0] = -1; path[0] = etp[v2]; return true; }
+                    if (par[v1] == v2) { dist = 1; sign[0] = +1; path[0] = etp[v1]; return true; }
+                }
+                return false;
+            }
+            if (Nd == 2) {
+                const int diff = std::abs(lev[v1] - lev[v2]);
+                if (diff == 1) {
+                    if (par[v2] == v1) { dist = 1; sign[0] = -1; path[0] = etp[v2]; return true; }
+                    if (par[v1] == v2) { dist = 1; sign[0] = +1; path[0] = etp[v1]; return true; }
+                } else if (diff == 2) {
+                    if (par[v2] >= 0 && par[par[v2]] == v1) {
+                        dist = 2; sign[0] = -1; sign[1] = -1; path[0] = etp[v2]; path[1] = etp[par[v2]]; return true;
+                    }
+                    if (par[v1] >= 0 && par[par[v1]] == v2) {
+                        dist = 2; sign[0] = +1; sign[1] = +1; path[0] = etp[v1]; path[1] = etp[par[v1]]; return true;
+                    }
+                } else if (diff == 0 && par[v1] == par[v2]) {
+                    dist = 2; sign[0] = -1; sign[1] = +1; path[0] = etp[v2]; path[1] = etp[v1]; return true;
+                }
+                return false;
+            }
+            for (int k = 0; k < Nd; k++) { path[k] = -1000; sign[k] = 0; }
+            if (lev[v1] == lev[v2]) {
+                const int halfNd = Nd / 2;
+                int pathend[MAX_ND] = {};
+                for (int k = 0; k < halfNd; k++) {
+                    sign[k] = +1; path[k] = etp[v1]; pathend[k] = etp[v2];
+                    v1 = par[v1]; v2 = par[v2];
+                    if (v1 == v2) {
+                        dist = 2 * (k + 1);
+                        for (int m = k + 1, cc = 0; m < dist; m++, cc++) { sign[m] = -1; path[m] = pathend[k - cc]; }
+                        return true;
+                    }
+                }
+            } else {
+                dist = std::abs(lev[v1] - lev[v2]);
+                if (dist <= Nd) {
+                    int lo = lev[v1] > lev[v2] ? v2 : v1, hi = lev[v1] > lev[v2] ? v1 : v2;
+                    const int sg = lev[v1] > lev[v2] ? +1 : -1;
+                    for (int k = 0; k < dist; k++) { path[k] = etp[hi]; sign[k] = sg; hi = par[hi]; }
+                    if (lo == hi) return true;
+                }
+            }
+            return false;
+        };
+        std::vector<int> poff(N + 1, 0), pnbr, plen, pep;
+        for (int i = 0; i < N; i++) {
+            poff[i] = (int)pnbr.size();
+            for (int j = 0; j < N; j++) {
+                if (j == i) continue;
+                int path[MAX_ND], sign[MAX_ND], dist = 0;
+                if (host_prox(j, i, dist, path, sign)) {
+                    pnbr.push_back(j);
+                    plen.push_back(dist);
+                    const size_t base = pep.size();
+                    pep.resize(base + MAX_ND, 0);
+                    for (int l = 0; l < dist; l++) pep[base + l] = sign[l] * (path[l] + 1);
+                }
+            }
+        }
+        poff[N] = (int)pnbr.size();
+        const int tot = std::max((int)pnbr.size(), 1);
+        if ((int)d.prox_nbr.extent(0) < tot) {
+            d.prox_nbr = V<int*>("mstar_pxnbr", tot + N);
+            d.prox_len = V<int*>("mstar_pxlen", tot + N);
+            d.prox_ep  = V<int**>("mstar_pxep", tot + N, MAX_ND);
+        }
+        Kokkos::View<const int*, Kokkos::HostSpace> hoff(poff.data(), N + 1);
+        Kokkos::deep_copy(d.prox_off, hoff);
+        if (!pnbr.empty()) {
+            const int cnt = (int)pnbr.size();
+            Kokkos::View<const int*, Kokkos::HostSpace> hnbr(pnbr.data(), cnt);
+            Kokkos::View<const int*, Kokkos::HostSpace> hlen(plen.data(), cnt);
+            Kokkos::View<const int**, Kokkos::LayoutRight, Kokkos::HostSpace> hep(pep.data(), cnt, MAX_ND);
+            Kokkos::deep_copy(Kokkos::subview(d.prox_nbr, std::make_pair(0, cnt)), hnbr);
+            Kokkos::deep_copy(Kokkos::subview(d.prox_len, std::make_pair(0, cnt)), hlen);
+            Kokkos::deep_copy(Kokkos::subview(d.prox_ep, std::make_pair(0, cnt), Kokkos::ALL), hep);
+        }
     }
 
 #ifdef MSTAR_HAVE_MPI
@@ -1554,15 +1691,121 @@ struct Engine {
 #ifdef MSTAR_HAVE_MPI
         const Kokkos::View<double*, Mem> fb = fbuf;
 #endif
+        if constexpr (std::is_same<Exec, HostExecSpace>::value) {
+            const bool plain = !dd.ss_mod && dd.sd_inv == 1.0;
+            const double G = dd.G;
+            const double* __restrict__ mp = dd.mass.data();
+            Kokkos::parallel_for("mstar_force_host", Kokkos::RangePolicy<Exec>(0, (int)(L1 - L0)),
+                                 KOKKOS_LAMBDA(int idx) {
+                const long lr = L0 + idx;
+                const int s = slot0 + (int)(lr / N), i = (int)(lr % N);
+                const double* __restrict__ px = &dd.posx(s, 0);
+                const double* __restrict__ py = &dd.posy(s, 0);
+                const double* __restrict__ pz = &dd.posz(s, 0);
+                const double xi0 = px[i], xi1 = py[i], xi2 = pz[i];
+                const int pbeg = dd.prox_off(i), pend = dd.prox_off(i + 1);
+                double ax = 0, ay = 0, az = 0, ui = 0;
+                int p = pbeg, j = 0;
+                auto do_cart_span = [&](int j_end) {
+                    if (plain) {
+                        const int hi1 = j_end < i ? j_end : i;
+                        for (int jj = j; jj < hi1; jj++) {
+                            const double d0 = px[jj] - xi0, d1 = py[jj] - xi1, d2 = pz[jj] - xi2;
+                            const double r2 = d0 * d0 + d1 * d1 + d2 * d2;
+                            const double invr = 1.0 / sqrt(r2);
+                            const double Ginvr3 = G * invr * invr * invr;
+                            const double mj = mp[jj];
+                            ax += mj * (d0 * Ginvr3); ay += mj * (d1 * Ginvr3); az += mj * (d2 * Ginvr3);
+                        }
+                        const int lo2 = j > i + 1 ? j : i + 1;
+                        for (int jj = lo2; jj < j_end; jj++) {
+                            const double d0 = px[jj] - xi0, d1 = py[jj] - xi1, d2 = pz[jj] - xi2;
+                            const double r2 = d0 * d0 + d1 * d1 + d2 * d2;
+                            const double invr = 1.0 / sqrt(r2);
+                            const double Ginvr3 = G * invr * invr * invr;
+                            const double mj = mp[jj];
+                            ui += mj * invr;
+                            ax += mj * (d0 * Ginvr3); ay += mj * (d1 * Ginvr3); az += mj * (d2 * Ginvr3);
+                        }
+                        j = j_end;
+                    } else {
+                        for (; j < j_end; j++) {
+                            if (j == i) continue;
+                            const double d0 = px[j] - xi0, d1 = py[j] - xi1, d2 = pz[j] - xi2;
+                            const double r2 = d0 * d0 + d1 * d1 + d2 * d2;
+                            double invr, Ginvr3;
+                            if (!dd.pair_kernel(i, j, r2, invr, Ginvr3)) continue;
+                            const double mj = mp[j];
+                            if (j > i) ui += mj * invr;
+                            ax += mj * (d0 * Ginvr3); ay += mj * (d1 * Ginvr3); az += mj * (d2 * Ginvr3);
+                        }
+                    }
+                };
+                while (p < pend) {
+                    const int j_prox = dd.prox_nbr(p);
+                    do_cart_span(j_prox);
+                    const int dlen = dd.prox_len(p);
+                    double d0 = 0, d1 = 0, d2 = 0;
+                    for (int l = 0; l < dlen; l++) {
+                        const int code = dd.prox_ep(p, l);
+                        const int e = (code > 0 ? code : -code) - 1;
+                        const double sg = code > 0 ? 1.0 : -1.0;
+                        d0 += sg * dd.epos(s, e, 0);
+                        d1 += sg * dd.epos(s, e, 1);
+                        d2 += sg * dd.epos(s, e, 2);
+                    }
+                    const double r2 = d0 * d0 + d1 * d1 + d2 * d2;
+                    double invr, Ginvr3;
+                    if (dd.pair_kernel(i, j, r2, invr, Ginvr3)) {
+                        const double mj = mp[j];
+                        if (j > i) ui += mj * invr;
+                        ax += mj * (d0 * Ginvr3); ay += mj * (d1 * Ginvr3); az += mj * (d2 * Ginvr3);
+                    }
+                    j++;
+                    p++;
+                }
+                do_cart_span(N);
+#ifdef MSTAR_HAVE_MPI
+                if (to_buf) { fb(4 * lr) = ax; fb(4 * lr + 1) = ay; fb(4 * lr + 2) = az; fb(4 * lr + 3) = ui; return; }
+#endif
+                double ai[3] = {ax, ay, az};
+                dd.extra_vindep(s, i, ai);
+                dd.acc(s, i, 0) = ai[0]; dd.acc(s, i, 1) = ai[1]; dd.acc(s, i, 2) = ai[2];
+                dd.u(s, i) = ui;
+            });
+            return;
+        }
         Kokkos::parallel_for("mstar_force", Kokkos::TeamPolicy<Exec>((int)(L1 - L0), Kokkos::AUTO),
                              KOKKOS_LAMBDA(const Team& t) {
             const long lr = L0 + t.league_rank();
             const int s = slot0 + (int)(lr / N), i = (int)(lr % N);
+            const double* __restrict__ px = &dd.posx(s, 0);
+            const double* __restrict__ py = &dd.posy(s, 0);
+            const double* __restrict__ pz = &dd.posz(s, 0);
+            const double xi0 = px[i], xi1 = py[i], xi2 = pz[i];
+            const int pbeg = dd.prox_off(i), pend = dd.prox_off(i + 1);
             Acc4 a;
             Kokkos::parallel_reduce(Kokkos::TeamThreadRange(t, N), [&](int j, Acc4& sum) {
                 if (j == i) return;
-                double dr[3];
-                const double r2 = dd.separation(s, i, j, dr);
+                double dr[3], r2;
+                int p = pbeg;
+                for (; p < pend && dd.prox_nbr(p) < j; p++) {}
+                if (p < pend && dd.prox_nbr(p) == j) {
+                    const int dlen = dd.prox_len(p);
+                    double d0 = 0, d1 = 0, d2 = 0;
+                    for (int l = 0; l < dlen; l++) {
+                        const int code = dd.prox_ep(p, l);
+                        const int e = (code > 0 ? code : -code) - 1;
+                        const double sg = code > 0 ? 1.0 : -1.0;
+                        d0 += sg * dd.epos(s, e, 0); d1 += sg * dd.epos(s, e, 1); d2 += sg * dd.epos(s, e, 2);
+                    }
+                    dr[0] = d0; dr[1] = d1; dr[2] = d2;
+                    r2 = d0 * d0 + d1 * d1 + d2 * d2;
+                } else {
+                    const double d0 = px[j] - xi0, d1 = py[j] - xi1, d2 = pz[j] - xi2;
+                    dr[0] = d0; dr[1] = d1; dr[2] = d2;
+                    r2 = d0 * d0 + d1 * d1 + d2 * d2;
+                }
                 double invr, Ginvr3;
                 if (!dd.pair_kernel(i, j, r2, invr, Ginvr3)) return;
                 const double mj = dd.mass(j);

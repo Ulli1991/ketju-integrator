@@ -91,7 +91,7 @@ struct Options {
     // ---- this library
     ExtraForces extra;                              // extra forces (off)
     bool host_engine = false;                       // run on the host execution space (small groups in GPU builds)
-    int team_rows_max_n = 96;                       // host engine: N <= this runs every GBS row inside one team
+    int team_rows_max_n = 48;                       // host engine: N <= this runs every GBS row inside one team
     int team_rows_max_n_device = 0;                 // device engine: the same (A100: the staged path is faster)
     int device_tree_min_n = 256;                    // device engine: the MST on the device from this size
     bool device_tree_everywhere = false;            // tests: the team MST on the host engine too

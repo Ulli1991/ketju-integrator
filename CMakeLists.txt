@@ -39,7 +39,10 @@ add_library(mstar::mstar ALIAS mstar)
 # 1.2e-12 without), and the PN, extra-force and C comparisons lose their round-off agreement. The contraction-sensitive
 # code is the softened kernels and the kink locator of src/kernels.hpp and their callers.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(mstar PRIVATE -ffp-contract=off)
+    target_compile_options(mstar PRIVATE
+        -ffp-contract=off
+        $<$<CONFIG:Release>:$<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:-O3 -march=native>>
+        $<$<CONFIG:RelWithDebInfo>:$<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:-O2 -g -march=native>>)
 endif()
 target_include_directories(mstar
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
