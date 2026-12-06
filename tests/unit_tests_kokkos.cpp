@@ -5,7 +5,9 @@
 // See LICENSE.md or <https://www.gnu.org/licenses/> for details.
 
 #include <Kokkos_Core.hpp>
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <type_traits>
 #include <gtest/gtest.h>
 #include <random>
@@ -39,20 +41,77 @@ void equal_mass_binary(mstar::System &S, double m0, double m1) {
 }
 } // namespace
 
-// Comparisons to the old AR-CHAIN based integrator, with the reference values computed using gbs tolerance = 1e-14 and
-// output time tolerance = 1e-12.
-TEST(Integration_versus_old_integrator, binary_system_full_pn_no_spin) {
+// Full-PN equal-mass binary to t = 1e6 (KETJU's binary_system_full_pn_no_spin set-up). KETJU's test ran at gbs tolerance
+// 1e-12 against the old AR-CHAIN integrator with the bar 10 * tol * successful_steps. That bar is below the run's own
+// error: against the converged (1e-14) result the 1e-12 run is off by 1.7e-8 relative, 20 tol steps (1e-11: 10, 1e-13: 27),
+// and the AR-CHAIN values are themselves 6.2e-9 from it. The test passed only while FMA contraction moved the result by
+// chance (it fails without contraction, from 5844cf0 on, and in KETJU's C library e70b815 alike: 829 steps, same state bit
+// for bit). See research_notes/ketju-integrator/eval_2026-12-06.md. It is split into three checks:
+namespace {
+struct FullPnBinary { double x[18]; long steps; };  // pos, vel, spin of both particles
+FullPnBinary full_pn_binary(double tol) {
     mstar::System S(2, 0);
     unit_system(S, mstar::PN_DYNAMIC_ALL);
+    S.options.gbs_relative_tolerance = tol;
     equal_mass_binary(S, 1, 1);
     const double tend = 1e6;
     S.run(tend);
-    const double reltol = 10 * S.options.gbs_relative_tolerance * S.perf.successful_steps;
-    ASSERT_EQ(S.num_pn_particles, 2);
-    ASSERT_NEAR(S.time, tend, tend * S.options.output_time_relative_tolerance);
-    const Expected e[2] = {{{-15.675129114282553, -24.12600028245775, 0.0}, {0.07932781836871444, -0.051044405469834665, 0.0}, {1.0, 0.0, 0.0}},
-                           {{15.675129114282553, 24.12600028245775, 0.0}, {-0.07932781836871444, 0.051044405469834665, 0.0}, {0.0, 1.0, 0.0}}};
-    check_binary(S, e, reltol);
+    EXPECT_EQ(S.num_pn_particles, 2);
+    EXPECT_NEAR(S.time, tend, tend * S.options.output_time_relative_tolerance);
+    FullPnBinary r{};
+    for (int p = 0; p < 2; ++p)
+        for (int i = 0; i < 3; ++i) {
+            r.x[9 * p + i] = P(S, p)[i];
+            r.x[9 * p + 3 + i] = V(S, p)[i];
+            r.x[9 * p + 6 + i] = SP(S, p)[i];
+        }
+    r.steps = S.perf.successful_steps;
+    return r;
+}
+// Largest relative difference over all components; a zero reference component must come out exactly zero.
+double max_rel_diff(const double (&a)[18], const double (&ref)[18]) {
+    double m = 0;
+    for (int k = 0; k < 18; ++k) m = std::max(m, ref[k] != 0 ? std::abs(a[k] - ref[k]) / std::abs(ref[k]) : std::abs(a[k]) * 1e300);
+    return m;
+}
+// This integrator at gbs tolerance 1e-14 (10645 steps): commit 081af3b, library built with -ffp-contract=off (as since
+// 5844cf0), Kokkos OpenMP on one thread, conda-forge clang 21 on arm64; KETJU's C library gives the same state at 1e-12.
+const double full_pn_ref_1e14[18] = {
+    -15.675129020127471, -24.126000342706543, 0, 0.079327818551685983, -0.051044405187711882, 0, 1, 0, 0,
+    15.675129017414225, 24.126000345038616, 0, -0.079327818551685983, 0.051044405187711882, 0, 0, 1, 0};
+// The old AR-CHAIN integrator (gbs tolerance 1e-14, output time tolerance 1e-12), KETJU's reference values.
+const double full_pn_ref_archain[18] = {
+    -15.675129114282553, -24.12600028245775, 0, 0.07932781836871444, -0.051044405469834665, 0, 1, 0, 0,
+    15.675129114282553, 24.12600028245775, 0, -0.07932781836871444, 0.051044405469834665, 0, 0, 1, 0};
+} // namespace
+
+// (1) Regression: at 1e-14 the state is the reference above. Bit-identical on CPUs (no contraction); the bar leaves room
+// for device math libraries, and is four orders below the run's distance to any other tolerance.
+TEST(Integration_full_pn_binary, regression_at_1e_14) {
+    const FullPnBinary r = full_pn_binary(1e-14);
+    const double d = max_rel_diff(r.x, full_pn_ref_1e14);
+    EXPECT_LE(d, 1e-12);
+    std::printf("  full-PN binary 1e-14: %ld steps, max rel diff to reference %.2e (bar 1e-12)\n", r.steps, d);
+}
+
+// (2) Convergence: the error against the 1e-14 state falls with each tighter tolerance (measured 6.0e-8, 1.7e-8, 5.1e-9).
+TEST(Integration_full_pn_binary, converges_in_gbs_tolerance) {
+    double prev = 0;
+    for (double tol : {1e-11, 1e-12, 1e-13}) {
+        const FullPnBinary r = full_pn_binary(tol);
+        const double e = max_rel_diff(r.x, full_pn_ref_1e14);
+        std::printf("  full-PN binary %.0e: %ld steps, max rel error %.2e\n", tol, r.steps, e);
+        if (tol != 1e-11) EXPECT_LT(e, prev);
+        prev = e;
+    }
+}
+
+// (3) Independent code: the 1e-14 state agrees with the old AR-CHAIN integrator to its own accuracy (measured 6.2e-9).
+TEST(Integration_versus_old_integrator, binary_system_full_pn_no_spin) {
+    const FullPnBinary r = full_pn_binary(1e-14);
+    const double d = max_rel_diff(r.x, full_pn_ref_archain);
+    EXPECT_LE(d, 2e-8);
+    std::printf("  full-PN binary 1e-14 vs AR-CHAIN: max rel diff %.2e (bar 2e-8)\n", d);
 }
 
 TEST(Integration_versus_old_integrator, binary_system_no_pn) {
