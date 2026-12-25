@@ -76,6 +76,10 @@ double max_rel_diff(const double (&a)[18], const double (&ref)[18]) {
 }
 // This integrator at gbs tolerance 1e-14 (10645 steps): commit 081af3b, library built with -ffp-contract=off (as since
 // 5844cf0), Kokkos OpenMP on one thread, conda-forge clang 21 on arm64; KETJU's C library gives the same state at 1e-12.
+// It is one realisation of the round-off: the state is reproduced bit for bit only with the same math library (clang
+// on macOS, arm64 and x86_64). GCC 14.4 with glibc 2.41 on x86_64 ends 5.3e-9 relative away in 11026 steps. Moving one
+// initial position by 2 to 21 ulp (80 runs, 40 with each of the two x86_64 builds) changes the 1e-14 state by 1.7e-10
+// to 1.1e-8 (median 3e-9) and the step count to 9467..11847: the step size control amplifies last-bit differences.
 const double full_pn_ref_1e14[18] = {
     -15.675129020127471, -24.126000342706543, 0, 0.079327818551685983, -0.051044405187711882, 0, 1, 0, 0,
     15.675129017414225, 24.126000345038616, 0, -0.079327818551685983, 0.051044405187711882, 0, 0, 1, 0};
@@ -85,24 +89,25 @@ const double full_pn_ref_archain[18] = {
     15.675129114282553, 24.12600028245775, 0, -0.07932781836871444, 0.051044405469834665, 0, 0, 1, 0};
 } // namespace
 
-// (1) Regression: at 1e-14 the state is the reference above. Bit-identical on CPUs (no contraction); the bar leaves room
-// for device math libraries, and is four orders below the run's distance to any other tolerance.
+// (1) Regression: at 1e-14 the state is the reference above within the round-off scatter. The bar is 2.8 times the
+// largest of the differences above; an error in a PN coefficient moves the state by orders of magnitude more.
 TEST(Integration_full_pn_binary, regression_at_1e_14) {
     const FullPnBinary r = full_pn_binary(1e-14);
     const double d = max_rel_diff(r.x, full_pn_ref_1e14);
-    EXPECT_LE(d, 1e-12);
-    std::printf("  full-PN binary 1e-14: %ld steps, max rel diff to reference %.2e (bar 1e-12)\n", r.steps, d);
+    EXPECT_LE(d, 3e-8);
+    std::printf("  full-PN binary 1e-14: %ld steps, max rel diff to reference %.2e (bar 3e-8)\n", r.steps, d);
 }
 
-// (2) Convergence: the error against the 1e-14 state falls with each tighter tolerance (measured 6.0e-8, 1.7e-8, 5.1e-9).
+// (2) Convergence: the error against the 1e-14 state falls with the tolerance down to the round-off scatter. Each bar is
+// about 3 times the largest error of the 80 perturbed runs above (1.2e-6, 1.2e-7, 4.2e-8, 1.6e-8). The errors of single
+// runs at 1e-12 and 1e-13 are not ordered (21 of the 80 runs have the larger error at 1e-13), so the bars are the check.
 TEST(Integration_full_pn_binary, converges_in_gbs_tolerance) {
-    double prev = 0;
-    for (double tol : {1e-11, 1e-12, 1e-13}) {
-        const FullPnBinary r = full_pn_binary(tol);
+    const double tols[4] = {1e-10, 1e-11, 1e-12, 1e-13}, bars[4] = {4e-6, 4e-7, 1.2e-7, 5e-8};
+    for (int t = 0; t < 4; ++t) {
+        const FullPnBinary r = full_pn_binary(tols[t]);
         const double e = max_rel_diff(r.x, full_pn_ref_1e14);
-        std::printf("  full-PN binary %.0e: %ld steps, max rel error %.2e\n", tol, r.steps, e);
-        if (tol != 1e-11) EXPECT_LT(e, prev);
-        prev = e;
+        std::printf("  full-PN binary %.0e: %ld steps, max rel error %.2e (bar %.1e)\n", tols[t], r.steps, e, bars[t]);
+        EXPECT_LE(e, bars[t]);
     }
 }
 
